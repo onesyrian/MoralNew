@@ -1675,6 +1675,22 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		activeLoop = outer
 	end
 
+	local TAIL_OPS = {
+		LOADNIL = true, LOADB = true, LOADN = true, LOADK = true, LOADKX = true,
+		MOVE = true, GETUPVAL = true, GETIMPORT = true,
+	}
+	local function returnTail(dest)
+		if not dest then return nil end
+		for j = dest, math.min(n, dest + 8) do
+			local op = ins[j]
+			if op.name == "RETURN" then
+				if op.b == 1 and j == n then return nil end
+				return j
+			end
+			if not TAIL_OPS[op.name] or (op.name == "LOADB" and op.c ~= 0) then return nil end
+		end
+	end
+
 	local function emitStraight(w, fromIdx, toIdx)
 		local start = fromIdx
 		for j = fromIdx, toIdx do
@@ -2025,12 +2041,32 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				if target ~= pc + i.len then
 					local action = loopAction(dest)
 					if not action and dest and ins[dest].name == "RETURN" and ins[dest].b == 1 then action = "return" end
+					local tailEnd = not action and returnTail(dest)
 					if action and (conditional or unconditional) then
 						if conditional then
 							w:put("if " .. renderCond(i, false) .. " then " .. action .. " end")
 						else
 							w:put(action)
 						end
+					elseif tailEnd and (conditional or unconditional) then
+						local condition = conditional and renderCond(i, false)
+						flushAll(w, pc)
+						local restore = snapshot()
+						for slot, entry in pairs(reg) do
+							local copy = {}
+							for key, value in pairs(entry) do copy[key] = value end
+							reg[slot] = copy
+						end
+						if condition then
+							w:put("if " .. condition .. " then")
+							w.indent += 1
+						end
+						emitStraight(w, dest, tailEnd)
+						if condition then
+							w.indent -= 1
+							w:put("end")
+						end
+						restore()
 					else
 						reportIssue(pc, name)
 						w:put(("-- Unresolved control flow at instruction %d (target %d)"):format(pc, target))
@@ -2925,7 +2961,19 @@ function M.decompile(root, allProtos, version, moduleName)
 	end
 	local rootIndex = root.index
 	local issues = {}
-	local ok, result = pcall(decompileProto, root, rootIndex, allProtos, rootIndex, false, nil, {}, moduleName, issues)
+	local ok, result = xpcall(decompileProto, function(message)
+		return tostring(message) .. "\n" .. debug.traceback()
+	end, root, rootIndex, allProtos, rootIndex, false, nil, {}, moduleName, issues)
+	if ok and not result:match("%S") then
+		local trivial = true
+		for _, op in ipairs(disasmlib.instructions(root)) do
+			if op.name ~= "PREPVARARGS" and op.name ~= "NOP" and op.name ~= "COVERAGE" and op.name ~= "BREAK" and op.name ~= "RETURN" then
+				trivial = false
+				break
+			end
+		end
+		if trivial then result = "return" end
+	end
 	if ok then
 		if #issues > 0 then
 			result = ("-- Partial reconstruction: %d marked site(s). First issue in %s.\n"):format(#issues, issues[1]) .. result
