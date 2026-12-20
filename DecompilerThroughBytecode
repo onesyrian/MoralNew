@@ -2659,6 +2659,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		return nil
 	end
 
+	local prepareLoop
 	local function tryMarkedLoop(fromIdx, toIdx)
 		local i = ins[fromIdx]
 		if i.name == "JUMP" then
@@ -2692,7 +2693,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		return nil
 	end
 
-	local function prepareLoop(w, first, last, exitIdx, atPc)
+	prepareLoop = function(w, first, last, exitIdx, atPc)
 		flushAll(w, atPc)
 		local joined = {}
 		for r in pairs(collectBranchWrites(first, last)) do
@@ -3193,6 +3194,8 @@ local function safeDecompile(bytecode, moduleName)
 	end
 	return source, status
 end
+
+print("Version : 1.0.0")
 
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
