@@ -1327,6 +1327,7 @@ local function resolveDecompiler(option, timeLimit)
 	end
 	if module == nil then
 		module = genv.AetherDecompiler
+		warn(module ~= nil)
 	end
 	if module == nil and DEFAULT_DECOMPILER_URL ~= "" then
 		module = loadModule(DEFAULT_DECOMPILER_URL)
