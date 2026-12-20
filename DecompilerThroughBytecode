@@ -3546,9 +3546,10 @@ local function safeDecompile(bytecode, moduleName)
 				"MORAL output did not compile: " .. tostring(message)
 		end
 	end
-	print("Version : 1.0.4")
 	return source, status
 end
+
+print("Version : 1.0.4")
 
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
