@@ -213,9 +213,44 @@ local BCRead = (function()
 			return
 		end
 		local typesize = r:varint()
-		if typesize > 0 then
-			r:skip(typesize)
+		if typesize <= 0 then
+			return
 		end
+		local finish = r.pos + typesize
+		local info = { params = {}, upvals = {}, locals = {} }
+		pcall(function()
+			local function readSignature(size)
+				local stop = r.pos + size
+				if size >= 2 and r:u8() == 5 then
+					local count = r:u8()
+					for i = 1, count do
+						if r.pos >= stop then break end
+						info.params[i] = r:u8()
+					end
+				end
+				r.pos = stop
+			end
+			if typesversion == 1 then
+				readSignature(typesize)
+				return
+			end
+			local sigSize = r:varint()
+			local upvalCount = r:varint()
+			local localCount = r:varint()
+			readSignature(sigSize)
+			for i = 1, upvalCount do
+				info.upvals[i] = r:u8()
+			end
+			for i = 1, localCount do
+				local kind = r:u8()
+				local reg = r:u8()
+				local startpc = r:varint()
+				local length = r:varint()
+				info.locals[i] = { kind = kind, reg = reg, startpc = startpc, endpc = startpc + length }
+			end
+		end)
+		r.pos = finish
+		return info
 	end
 
 	local function readProto(r, version, typesversion, strings)
@@ -228,7 +263,7 @@ local BCRead = (function()
 		p.flags = 0
 		if version >= 4 then
 			p.flags = r:u8()
-			readTypeInfoBlob(r, version, typesversion)
+			p.typeinfo = readTypeInfoBlob(r, version, typesversion)
 		end
 
 		local sizecode = r:varint()
@@ -385,10 +420,11 @@ local BCRead = (function()
 			strings[i] = r:bytes(len)
 		end
 
+		local userdataNames = {}
 		if typesversion == 3 then
 			local index = r:u8()
 			while index ~= 0 do
-				readString(r, strings)
+				userdataNames[index] = readString(r, strings)
 				index = r:u8()
 			end
 		end
@@ -404,6 +440,7 @@ local BCRead = (function()
 			end
 			local p = readProto(r, version, typesversion, strings)
 			p.index = i - 1
+			p.userdataNames = userdataNames
 			if protoSize then
 				r.pos = startPos + protoSize
 			end
@@ -592,6 +629,23 @@ local function decodeImport(proto, iid)
 	return table.concat(path, ".")
 end
 
+local function numberText(v)
+	if type(v) ~= "number" then
+		return tostring(v)
+	elseif v ~= v then
+		return "(0/0)"
+	elseif v == math.huge then
+		return "math.huge"
+	elseif v == -math.huge then
+		return "-math.huge"
+	end
+	local text = tostring(v)
+	if text:match("^%-?inf") or text:match("nan") then
+		return v > 0 and "math.huge" or "-math.huge"
+	end
+	return text
+end
+
 local function constText(proto, idx)
 	local e = proto.k[idx + 1]
 	if not e then
@@ -602,19 +656,11 @@ local function constText(proto, idx)
 	elseif e.kind == "bool" then
 		return tostring(e.value)
 	elseif e.kind == "number" then
-		local v = e.value
-		if v ~= v then
-			return "(0/0)"
-		elseif v == math.huge then
-			return "math.huge"
-		elseif v == -math.huge then
-			return "-math.huge"
-		end
-		return tostring(v)
+		return numberText(e.value)
 	elseif e.kind == "string" then
 		return quote(e.value)
 	elseif e.kind == "vector" then
-		return ("Vector3.new(%g, %g, %g)"):format(e.x, e.y, e.z)
+		return ("Vector3.new(%s, %s, %s)"):format(numberText(e.x), numberText(e.y), numberText(e.z))
 	elseif e.kind == "import" then
 		return decodeImport(proto, e.iid)
 	else
@@ -816,6 +862,92 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	local function findLocalName(r, atPc)
 		local lv = findLocalVar(r, atPc)
 		return lv and lv.name
+	end
+
+	local typeinfo = proto.typeinfo
+	local paramNames = {}
+	local BASE_TYPES = {
+		[0] = "nil", "boolean", "number", "string", "{ [any]: any }", "(...any) -> ...any",
+		"thread", false, "Vector3", "buffer",
+	}
+	local INSTANCE_METHODS = {}
+	for word in ("GetAttribute SetAttribute GetAttributes FindFirstChild WaitForChild FindFirstChildOfClass FindFirstChildWhichIsA FindFirstAncestor FindFirstAncestorOfClass FindFirstAncestorWhichIsA IsA IsDescendantOf IsAncestorOf Clone Destroy ClearAllChildren GetChildren GetDescendants GetPropertyChangedSignal GetAttributeChangedSignal HasTag AddTag RemoveTag GetTags GetFullName GetPivot PivotTo"):gmatch("%S+") do
+		INSTANCE_METHODS[word] = true
+	end
+	local INSTANCE_FIELDS = {}
+	for word in ("Parent Name ClassName Character Archivable ChildAdded ChildRemoved DescendantAdded Destroying AncestryChanged PrimaryPart Humanoid PlayerGui Backpack UserId DisplayName"):gmatch("%S+") do
+		INSTANCE_FIELDS[word] = true
+	end
+
+	local function luauType(kind, userdataGuess)
+		if type(kind) ~= "number" then return nil end
+		local base = kind % 128
+		local text
+		if base == 15 or base == 0 then
+			return nil
+		elseif base == 7 then
+			text = userdataGuess or "any"
+		elseif base >= 64 and base < 96 then
+			local named = proto.userdataNames and proto.userdataNames[base - 64 + 1]
+			text = isIdent(named) and named or "any"
+		else
+			text = BASE_TYPES[base] or nil
+		end
+		if not text or text == "any" then return text end
+		if kind >= 128 then
+			text = text:find(" ", 1, true) and ("(" .. text .. ")?") or (text .. "?")
+		end
+		return text
+	end
+
+	local function typedLocalType(r, atPc)
+		if not typeinfo or not atPc then return nil end
+		for _, entry in ipairs(typeinfo.locals) do
+			if entry.reg == r and atPc >= entry.startpc and atPc <= entry.endpc then
+				local text = luauType(entry.kind)
+				if text and text ~= "any" then return text end
+			end
+		end
+		return nil
+	end
+
+	local CONSTRUCTED_TYPES = {
+		Vector3 = true, Vector2 = true, CFrame = true, Color3 = true, UDim2 = true, UDim = true,
+		TweenInfo = true, NumberRange = true, NumberSequence = true, ColorSequence = true, Rect = true,
+		Ray = true, BrickColor = true, Region3 = true, NumberSequenceKeypoint = true, ColorSequenceKeypoint = true,
+	}
+	local NUMBER_CALLS = {
+		["math.floor"] = true, ["math.ceil"] = true, ["math.round"] = true, ["math.abs"] = true,
+		["math.min"] = true, ["math.max"] = true, ["math.clamp"] = true, ["math.random"] = true,
+		["math.sqrt"] = true, ["math.sign"] = true, ["os.clock"] = true, ["os.time"] = true, ["tick"] = true,
+	}
+	local function inferType(text)
+		if type(text) ~= "string" then return nil end
+		local compound = text:find(" or ", 1, true) or text:find(" and ", 1, true)
+		if text == "true" or text == "false" or (text:match("^%(not ") and not compound) then return "boolean" end
+		if tonumber(text) or text == "math.huge" or text == "-math.huge" or text:match("^%(#[%w_%.]+%)$") then return "number" end
+		if text:match('^"') and text:match('"$') and not text:find('" .. ', 1, true) then return "string" end
+		if text:match("^%(.+ %.%. .+%)$") or text:match("^tostring%(") or text:match("^string%.format%(")
+			or text:match("^%(?\".-\"%)?:format%(") then
+			return "string"
+		end
+		local class = text:match('^Instance%.new%("([%a_][%w_]*)"%)$')
+			or text:match('^[%a_][%w_%.]*:GetService%("([%a_][%w_]*)"%)$')
+		if class then return class end
+		local ctor = text:match("^([%a_][%w_]*)%.[%a_][%w_]*%(")
+		if ctor and CONSTRUCTED_TYPES[ctor] then return ctor end
+		local fn = text:match("^([%a_][%w_%.]*)%(")
+		if fn and NUMBER_CALLS[fn] then return "number" end
+		if text:match(":IsA%(") or text:match(":HasTag%(") or text:match(":IsDescendantOf%(") then return "boolean" end
+		return nil
+	end
+
+	local function annotate(name, r, atPc, text)
+		local kind = typedLocalType(r, atPc) or inferType(text)
+		if kind and kind ~= "any" and kind ~= "nil" then
+			return name .. ": " .. kind
+		end
+		return name
 	end
 
 	local isCounterReg = {}
@@ -1143,8 +1275,43 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		return true
 	end
 
+	local function anchorOf(r)
+		local e = reg[r]
+		if declared[r] and e and e.emitted and isLocalName(e.text)
+			and (e.joined or e.captured or (activeLoop and activeLoop.carried[r])) then
+			return e
+		end
+	end
+
+	local function argumentUse(index, r)
+		for j = index + 1, math.min(n, index + 48) do
+			local op = ins[j]
+			local name = op.name
+			if isLeader[op.pc] or isBranchy(name) or name == "RETURN" or name == "CAPTURE" or name == "CLOSEUPVALS"
+				or name == "SETGLOBAL" or name == "SETUPVAL" then
+				return false
+			end
+			if not bcread.FASTCALLC[name] then
+				if readsRegister(op, r) then
+					if name ~= "CALL" and name ~= "CALLFB" then return false end
+					return writes(op, r) or not liveFrom(j + 1, r)
+				end
+				if (name == "CALL" or name == "CALLFB") and op.c == 1 then return false end
+				local target
+				if name == "SETTABLE" or name == "SETTABLEKS" or name == "SETTABLEN" or name == "SETUDATAKS" then
+					target = op.b
+				else
+					target = op.a
+				end
+				if target <= r or declared[target] or findLocalVar(target, op.pc + op.len - 1) then return false end
+			end
+		end
+		return false
+	end
+
 	local function directUse(index, r)
 		if not index then return false end
+		if argumentUse(index, r) then return true end
 		if ins[index].name == "GETUPVAL" then
 			local stop = index + 1
 			while ins[stop] and ins[stop].name == "GETUPVAL" and ins[stop].a ~= r and not isLeader[ins[stop].pc] do
@@ -1162,11 +1329,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				return call and (call.name == "CALL" or call.name == "CALLFB") and call.a == op.a
 					and not isLeader[call.pc] and readsRegister(call, r) and not liveFrom(j + 2, r)
 			end
-			if j == index + 1 and (op.name == "GETTABLEKS" or op.name == "GETTABLE" or op.name == "GETTABLEN"
+			if j == index + 1 and op.name == "MOVE" and op.b == r and op.a ~= r then
+				return anchorOf(op.a) ~= nil and not liveFrom(j + 1, r)
+			end
+			if (op.name == "GETTABLEKS" or op.name == "GETTABLE" or op.name == "GETTABLEN"
 				or op.name == "NAMECALL" or op.name == "NAMECALLUDATA" or op.name == "SETTABLEKS") and readsRegister(op, r) then
 				return writes(op, r) or not liveFrom(j + 1, r)
 			end
-			if j == index + 1 and isBranchy(op.name) and readsRegister(op, r) then
+			if isBranchy(op.name) and readsRegister(op, r) then
 				local dest = pcToIdx[jumpTarget(op.pc, op.d)]
 				return dest and dest > j and not liveFrom(dest, r) and not liveFrom(j + 1, r)
 			end
@@ -1265,12 +1435,47 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 	end
 
+	local STATEMENT_OPS = {
+		SETGLOBAL = true, SETUPVAL = true, SETTABLE = true, SETTABLEKS = true, SETTABLEN = true,
+		SETUDATAKS = true, SETLIST = true, RETURN = true, CLOSEUPVALS = true, CAPTURE = true,
+	}
+	local function writesBack(index, r)
+		for j = index + 1, math.min(n, index + 64) do
+			local op = ins[j]
+			if isLeader[op.pc] then return false end
+			if not bcread.FASTCALLC[op.name] then
+				if readsRegister(op, r) then
+					return writes(op, r) and op.name ~= "FORGLOOP" and not STATEMENT_OPS[op.name]
+				end
+				if writes(op, r) or isBranchy(op.name) or STATEMENT_OPS[op.name] then return false end
+				if (op.name == "CALL" or op.name == "CALLFB") and op.c == 1 then return false end
+			end
+		end
+		return false
+	end
+
 	local function set(w, r, text, pure, atPc, deferrable, nextIdxOverride)
+		local orderedValue = nil
 		local index = atPc and pcToIdx[atPc]
 		local op = index and ins[index]
 		local live = op and findLocalVar(r, atPc + op.len - 1)
+		if reg[r] and reg[r].home then
+			reg[r] = reg[r].home
+			declared[r] = true
+		end
+		local anchor = anchorOf(r)
+		if anchor and index and (not live or declaredLv[r] == live) and writesBack(index, r) then
+			reg[r] = { text = text, pure = true, emitted = false, home = anchor }
+			return
+		end
 		if declared[r] and reg[r] and not isLocalName(reg[r].text) then
 			declared[r], declaredLv[r] = nil, nil
+		end
+		if declared[r] and reg[r] and not live and not declaredLv[r] and not reg[r].joined and not reg[r].captured
+			and not (activeLoop and activeLoop.carried[r]) and not paramNames[reg[r].text]
+			and not (exportReg == r and exportName == reg[r].text) then
+			declared[r], declaredLv[r] = nil, nil
+			reg[r] = nil
 		end
 		if declared[r] and reg[r] and reg[r].sealed and not (live and declaredLv[r] == live) then
 			declared[r], declaredLv[r] = nil, nil
@@ -1308,7 +1513,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		if live and isIdent(live.name) then
 			local existing = declared[r] and declaredLv[r] == live
 			local nm = nameForLocvar(live)
-			w:put((existing and "" or "local ") .. nm .. " = " .. text)
+			w:put((existing and nm or ("local " .. annotate(nm, r, atPc + op.len - 1, text))) .. " = " .. text)
 			declared[r], declaredLv[r] = true, live
 			reg[r] = {text = nm, pure = true, emitted = true, reassigned = existing or nil}
 			return
@@ -1323,6 +1528,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				text = "(" .. text .. ")"
 			end
 			pure = true
+			orderedValue = true
 		end
 		if declared[r] then
 			local newLv = atPc and findLocalVar(r, atPc)
@@ -1353,7 +1559,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		if old and not old.pure and not old.emitted then
 			flush(w, r, atPc)
 		end
-		reg[r] = { text = text, pure = pure, emitted = false }
+		reg[r] = { text = text, pure = pure, emitted = false, ordered = orderedValue }
 		if fieldArithmetic[atPc] then
 			local nextOp = ins[index+1]
 			local single = nextOp and not isLeader[nextOp.pc] and readsRegister(nextOp, r)
@@ -1367,6 +1573,25 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	flush = function(w, r, atPc)
 		local e = reg[r]
 		if not e or e.emitted then
+			return
+		end
+		for earlier = 0, r - 1 do
+			local other = reg[earlier]
+			if other and other.ordered and not other.emitted then flush(w, earlier, atPc) end
+		end
+		e = reg[r]
+		if not e or e.emitted then return end
+		local startIdx = atPc and pcToIdx[atPc]
+		if startIdx and e.pure and not e.tablelit and not e.home and not e.exportName and not declared[r]
+			and (e.text == "nil" or e.text == "true" or e.text == "false" or tonumber(e.text) or e.text:match('^"[^"]*"$'))
+			and not liveFrom(startIdx, r) then
+			reg[r] = nil
+			return
+		end
+		if e.home then
+			w:put(e.home.text .. " = " .. e.text)
+			reg[r] = e.home
+			declared[r] = true
 			return
 		end
 		local text = e.text
@@ -1398,7 +1623,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		local nm = e.exportName or regname(r, atPc, text, hint)
 		declaredLv[r] = atPc and findLocalVar(r, atPc)
-		w:put(("local %s = %s"):format(nm, text))
+		w:put(("local %s = %s"):format(e.tablelit and nm or annotate(nm, r, atPc, text), text))
 		reg[r] = { text = nm, pure = true, emitted = true }
 		declared[r] = true
 	end
@@ -1408,9 +1633,16 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		local target = condition and pcToIdx[jumpTarget(condition.pc, condition.d)]
 		for r = 0, proto.maxstacksize - 1 do
 			if reg[r] and not reg[r].emitted then
-				local testOnly = condition and target and reg[r].pure and readsRegister(condition, r)
+				local e = reg[r]
+				local testOnly = condition and target and e.pure and readsRegister(condition, r)
 					and not liveFrom(index + 1, r) and not liveFrom(target, r)
-				if not testOnly then flush(w, r, atPc) end
+				local dead = index and e.pure and not e.ordered and not e.tablelit and not e.home and not e.exportName
+					and not e.inlineFunction and not declared[r] and not liveFrom(index, r)
+				if dead then
+					reg[r] = nil
+				elseif not testOnly then
+					flush(w, r, atPc)
+				end
 			end
 		end
 	end
@@ -1419,7 +1651,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		for r = 0, proto.maxstacksize - 1 do
 			local e = reg[r]
 			if e and not e.emitted and not e.tablelit and not e.inlineField and not readsRegister(op, r) then
-				local risky = not e.pure
+				local risky = not e.pure or e.ordered
 				if not risky and e.text then
 					for s = 0, proto.maxstacksize - 1 do
 						local c = reg[s]
@@ -1889,8 +2121,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				local key = proto.k[i.aux + 1].value
 				local objText = get(i.b, pc)
 				if objText:match('^"') or objText:match("^%d") then objText = "(" .. objText .. ")" end
+				local anchor = reg[i.a] and reg[i.a].home or anchorOf(i.a)
+				local anchorLv = declaredLv[i.a]
 				if isIdent(key) then
 					setPureEmitted(i.a, ("%s:%s"):format(objText, key), { namecall = true })
+					if anchor and i.b ~= i.a then
+						reg[i.a].home = anchor
+						declared[i.a], declaredLv[i.a] = true, anchorLv
+					end
 				else
 					local receiver = uniqueName("receiver", nameCounters)
 					w:put("local " .. receiver .. " = " .. objText)
@@ -2211,6 +2449,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			elseif not (op.name == "GETTABLEKS" or op.name == "GETTABLEN" or op.name == "GETTABLE"
 				or op.name == "MOVE" or op.name == "GETIMPORT" or op.name == "GETUPVAL"
 				or op.name == "GETGLOBAL" or op.name == "LOADN" or op.name == "LOADK"
+				or op.name == "LOADKX" or op.name == "LOADNIL" or (op.name == "LOADB" and op.c == 0)
 				or op.name == "LENGTH" or op.name == "NAMECALL" or op.name == "NOT"
 				or ((op.name == "CALL" or op.name == "CALLFB") and op.c == 2 and op.b > 0)) then
 				break
@@ -2484,30 +2723,66 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			kind = "if",
 			consume = afterIdx - fromIdx,
 			render = function(w)
+				local branchWrites = collectBranchWrites(thenStart, hasElse and elseEndIdx or thenEnd)
+				for r in pairs(branchWrites) do
+					local e = reg[r]
+					if e and e.pure and not e.emitted and not e.tablelit and not declared[r] and not readsRegister(i, r)
+						and liveFrom(afterIdx, r) and not liveFrom(thenStart, r) and not liveFrom(elseStartIdx, r) then
+						reg[r] = nil
+					end
+				end
 				flushAll(w, i.pc, i)
 
-				local branchWrites = collectBranchWrites(thenStart, hasElse and elseEndIdx or thenEnd)
+				local function armType(r)
+					local found
+					for j = thenStart, hasElse and elseEndIdx or thenEnd do
+						local op = ins[j]
+						if writes(op, r) then
+							local kind
+							if op.name == "LOADN" then kind = "number"
+							elseif op.name == "LOADB" then kind = "boolean"
+							elseif op.name == "LOADK" or op.name == "LOADKX" then
+								local k = proto.k[(op.name == "LOADK" and op.d or op.aux) + 1]
+								kind = k and (k.kind == "number" and "number" or k.kind == "string" and "string" or k.kind == "bool" and "boolean")
+							elseif op.name == "CONCAT" then kind = "string"
+							end
+							if not kind or (found and found ~= kind) then return nil end
+							found = kind
+						end
+					end
+					return found
+				end
 				local joined = {}
 				for r = 0, proto.maxstacksize - 1 do
 					if branchWrites[r] and liveFrom(afterIdx, r) then
 						joined[r] = true
+						local needInit = liveFrom(thenStart, r) or liveFrom(elseStartIdx, r)
 						local born = ins[afterIdx] and findLocalVar(r, ins[afterIdx].pc)
+						local old = reg[r]
+						local keep = declared[r] and old and isLocalName(old.text)
+							and (needInit or old.joined or old.captured or declaredLv[r] or paramNames[old.text]
+								or (activeLoop and activeLoop.carried[r]))
 						if born and born.startpc >= i.pc and born ~= declaredLv[r] and isIdent(born.name)
-							and not (reg[r] and reg[r].captured) then
+							and not (old and old.captured) then
 							local nm = nameForLocvar(born)
-							local current = reg[r] and get(r, i.pc)
-							w:put("local " .. nm .. ((current and current ~= nm) and (" = " .. current) or ""))
+							local current = needInit and old and get(r, i.pc)
+							w:put("local " .. annotate(nm, r, ins[afterIdx].pc, current) .. ((current and current ~= nm) and (" = " .. current) or ""))
 							declared[r] = true
 							declaredLv[r] = born
 							reg[r] = { text = nm, pure = true, emitted = true }
-						elseif not (declared[r] and reg[r] and isLocalName(reg[r].text)) then
-						local current = reg[r] and get(r, i.pc)
-						local nm = (r == exportReg and exportPc and exportPc >= i.pc and exportPc < ins[afterIdx].pc)
-							and exportIdentifier() or regname(r, i.pc)
-						w:put("local " .. nm .. ((current and current ~= "nil") and (" = " .. current) or ""))
-						declared[r] = true
-						declaredLv[r] = nil
-						reg[r] = { text = nm, pure = true, emitted = true }
+						elseif not keep then
+							local current = needInit and old and get(r, i.pc)
+							local nm = (r == exportReg and exportPc and exportPc >= i.pc and exportPc < ins[afterIdx].pc)
+								and exportIdentifier() or regname(r, i.pc)
+							local declaredName = annotate(nm, r, ins[afterIdx].pc, current)
+							local kind = declaredName == nm and armType(r)
+							if kind and (not current or current == "nil" or inferType(current) == kind) then
+								declaredName = nm .. ": " .. kind
+							end
+							w:put("local " .. declaredName .. ((current and current ~= "nil") and (" = " .. current) or ""))
+							declared[r] = true
+							declaredLv[r] = nil
+							reg[r] = { text = nm, pure = true, emitted = true }
 						end
 					end
 				end
@@ -2984,7 +3259,23 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		local nm = (paramLv and paramLv.name:match("^[%a_][%w_]*$"))
 			and nameForLocvar(paramLv)
 			or uniqueName(parameterName(p), nameCounters)
-		table.insert(params, nm)
+		paramNames[nm] = true
+		local kind = typeinfo and typeinfo.params[p + 1]
+		local guess
+		if kind and kind % 128 == 7 then
+			for _, op in ipairs(ins) do
+				if writes(op, p) then break end
+				local key = op.aux and proto.k[op.aux + 1]
+				key = key and key.value
+				if (op.name == "NAMECALL" and op.b == p and INSTANCE_METHODS[key])
+					or ((op.name == "GETTABLEKS" or op.name == "SETTABLEKS") and op.b == p and INSTANCE_FIELDS[key]) then
+					guess = "Instance"
+					break
+				end
+			end
+		end
+		local typeText = luauType(kind, guess)
+		table.insert(params, (typeText and typeText ~= "any") and (nm .. ": " .. typeText) or nm)
 		declared[p] = true
 		declaredLv[p] = paramLv
 		reg[p] = { text = nm, pure = true, emitted = true }
@@ -3124,8 +3415,11 @@ end
 
 local function decompile(bytecode, moduleName)
 	if type(bytecode) == "buffer" then bytecode = buffer.tostring(bytecode) end
-	if type(bytecode) ~= "string" or #bytecode == 0 then
-		return nil, "Expected a non-empty Luau bytecode string or buffer."
+	if bytecode == nil or (type(bytecode) == "string" and not bytecode:match("[^%z%s]")) then
+		return "", "MORAL | empty script"
+	end
+	if type(bytecode) ~= "string" then
+		return nil, "Expected a Luau bytecode string or buffer."
 	end
 	if moduleName ~= nil and type(moduleName) ~= "string" then
 		return nil, "Expected a string module name or nil."
@@ -3140,19 +3434,28 @@ local function decompile(bytecode, moduleName)
 		return nil, "MORAL parsed the bytecode but did not find a root prototype."
 	end
 
-	local normalized = NormalizeBytecodeOpcodes(protos)
-
-	local trivial = true
-	for _, op in ipairs(Disasm.instructions(root)) do
-		if op.name ~= "PREPVARARGS" and op.name ~= "NOP" and op.name ~= "COVERAGE" and op.name ~= "BREAK"
-			and not (op.name == "RETURN" and op.b == 1) then
-			trivial = false
-			break
+	local function isTrivial(multiplier)
+		local code = root.code
+		local pc = 1
+		while pc <= (root.sizecode or #code) do
+			local word = code[pc]
+			local opcode = ((word % 256) * multiplier) % 256
+			local def = BCRead.OPS[opcode]
+			local name = def and def[1]
+			if name == "RETURN" then
+				if math.floor(word / 65536) % 256 ~= 1 then return false end
+			elseif name ~= "PREPVARARGS" and name ~= "NOP" and name ~= "COVERAGE" and name ~= "BREAK" then
+				return false
+			end
+			pc += (def and def[2]) and 2 or 1
 		end
+		return true
 	end
-	if trivial then
+	if isTrivial(1) or isTrivial(203) then
 		return "", "MORAL | empty script"
 	end
+
+	local normalized = NormalizeBytecodeOpcodes(protos)
 
 	local status = string.format(
 		"MORAL built-in decompiler | bytecode v%d | %d prototypes | %d bytes",
@@ -3162,7 +3465,10 @@ local function decompile(bytecode, moduleName)
 	) .. (normalized and " | Roblox opcode encoding normalized" or " | standard opcode encoding")
 
 	local decompileSuccess, reconstructed = pcall(Decompile.decompile, root, protos, version, moduleName)
-	if decompileSuccess and type(reconstructed) == "string" and reconstructed:match("%S") then
+	if decompileSuccess and type(reconstructed) == "string" then
+		if not reconstructed:match("%S") then
+			return "", "MORAL | empty script"
+		end
 		return reconstructed, status
 	end
 
@@ -3184,6 +3490,10 @@ local function safeDecompile(bytecode, moduleName)
 	if type(source) ~= "string" then
 		return blockComment("MORAL: " .. tostring(status)), tostring(status)
 	end
+	local trimmed = source:gsub("^%s+", ""):gsub("%s+$", "")
+	if trimmed == "" or trimmed == "return" then
+		return "", "MORAL | empty script"
+	end
 	local compile = loadstring or load
 	if compile and source:match("%S") then
 		local called, chunk, message = pcall(compile, source)
@@ -3195,7 +3505,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.0.0")
+print("Version : 1.0.2")
 
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
