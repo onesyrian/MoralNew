@@ -1721,6 +1721,46 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 	end
 
+	local function branchDest(op)
+		if isBranchy(op.name) then
+			return pcToIdx[jumpTarget(op.pc, op.name == "JUMPX" and op.e or op.d)]
+		elseif op.name == "LOADB" and op.c ~= 0 then
+			return pcToIdx[op.pc + op.c + 1]
+		end
+	end
+
+	local function movedBlock(dest, fromIdx)
+		if not dest or dest <= fromIdx + 1 then return nil end
+		local prev = ins[dest - 1]
+		if not prev or prev.name ~= "RETURN" then
+			return nil
+		end
+		local reach, last = dest, nil
+		for k = dest, n do
+			local op = ins[k]
+			local t = branchDest(op)
+			if t then
+				if t < dest then
+					if not activeLoop or (t ~= activeLoop.step and t ~= activeLoop.exit) then return nil end
+				elseif t > reach then
+					reach = t
+				end
+			end
+			if op.name == "RETURN" and k >= reach then
+				last = k
+				break
+			end
+		end
+		if not last then return nil end
+		for j = 1, n do
+			if j ~= fromIdx and (j < dest or j > last) then
+				local t = branchDest(ins[j])
+				if t and t >= dest and t <= last then return nil end
+			end
+		end
+		return last
+	end
+
 	local function emitStraight(w, fromIdx, toIdx)
 		local start = fromIdx
 		for j = fromIdx, toIdx do
@@ -2071,7 +2111,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				if target ~= pc + i.len then
 					local action = loopAction(dest)
 					if not action and dest and ins[dest].name == "RETURN" and ins[dest].b == 1 then action = "return" end
-					local tailEnd = not action and returnTail(dest)
+					local tailEnd = not action and (returnTail(dest) or movedBlock(dest, idx))
 					if action and (conditional or unconditional) then
 						if conditional then
 							w:put("if " .. renderCond(i, false) .. " then " .. action .. " end")
@@ -2091,7 +2131,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 							w:put("if " .. condition .. " then")
 							w.indent += 1
 						end
-						emitStraight(w, dest, tailEnd)
+						emitRegion(w, dest, tailEnd)
 						if condition then
 							w.indent -= 1
 							w:put("end")
@@ -3073,6 +3113,14 @@ local function NormalizeBytecodeOpcodes(protos)
 	return true, normalScore, robloxScore
 end
 
+local function blockComment(text)
+	local level = ""
+	while text:find("]" .. level .. "]", 1, true) do
+		level ..= "="
+	end
+	return "--[" .. level .. "[\n" .. text .. "\n]" .. level .. "]\n"
+end
+
 local function decompile(bytecode, moduleName)
 	if type(bytecode) == "buffer" then bytecode = buffer.tostring(bytecode) end
 	if type(bytecode) ~= "string" or #bytecode == 0 then
@@ -3093,32 +3141,59 @@ local function decompile(bytecode, moduleName)
 
 	local normalized = NormalizeBytecodeOpcodes(protos)
 
+	local trivial = true
+	for _, op in ipairs(Disasm.instructions(root)) do
+		if op.name ~= "PREPVARARGS" and op.name ~= "NOP" and op.name ~= "COVERAGE" and op.name ~= "BREAK"
+			and not (op.name == "RETURN" and op.b == 1) then
+			trivial = false
+			break
+		end
+	end
+	if trivial then
+		return "", "MORAL | empty script"
+	end
+
+	local status = string.format(
+		"MORAL built-in decompiler | bytecode v%d | %d prototypes | %d bytes",
+		tonumber(version) or 0,
+		#protos,
+		#bytecode
+	) .. (normalized and " | Roblox opcode encoding normalized" or " | standard opcode encoding")
 
 	local decompileSuccess, reconstructed = pcall(Decompile.decompile, root, protos, version, moduleName)
 	if decompileSuccess and type(reconstructed) == "string" and reconstructed:match("%S") then
-		return reconstructed, string.format(
-			"MORAL built-in decompiler | bytecode v%d | %d prototypes | %d bytes",
-			tonumber(version) or 0,
-			#protos,
-			#bytecode
-		) .. (normalized and " | Roblox opcode encoding normalized" or " | standard opcode encoding")
+		return reconstructed, status
 	end
 
 	local disassemblySuccess, disassembly = pcall(Disasm.disassemble, root, protos)
-	local output = {
-		"-- MORAL RECONSTRUCTION FAILED",
-		"-- The bytecode parser succeeded, but source reconstruction failed.",
-		"-- No fabricated source was generated.",
+	local body = table.concat({
+		"MORAL could not rebuild this script.",
+		"Error: " .. tostring(reconstructed),
 		"",
-		"-- Decompiler error: " .. tostring(reconstructed),
-		"",
-		"-- Decoded instruction listing:",
-		disassemblySuccess and tostring(disassembly) or ("-- Disassembly failed: " .. tostring(disassembly)),
-	}
-
-	return table.concat(output, "\n"), "MORAL bytecode disassembly fallback"
+		disassemblySuccess and tostring(disassembly) or ("Disassembly failed: " .. tostring(disassembly)),
+	}, "\n")
+	return blockComment(body), "MORAL failed: " .. tostring(reconstructed)
 end
 
-return setmetatable({decompile = decompile}, {
-	__call = function(_, ...) return decompile(...) end,
+local function safeDecompile(bytecode, moduleName)
+	local ok, source, status = pcall(decompile, bytecode, moduleName)
+	if not ok then
+		return blockComment("MORAL crashed: " .. tostring(source)), "MORAL crashed: " .. tostring(source)
+	end
+	if type(source) ~= "string" then
+		return blockComment("MORAL: " .. tostring(status)), tostring(status)
+	end
+	local compile = loadstring or load
+	if compile and source:match("%S") then
+		local called, chunk, message = pcall(compile, source)
+		if called and chunk == nil and message ~= nil then
+			return blockComment("MORAL output did not compile: " .. tostring(message) .. "\n\n" .. source),
+				"MORAL output did not compile: " .. tostring(message)
+		end
+	end
+	return source, status
+end
+
+return setmetatable({decompile = safeDecompile}, {
+	__call = function(_, ...) return safeDecompile(...) end,
 })
