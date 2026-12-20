@@ -2125,7 +2125,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				local anchorLv = declaredLv[i.a]
 				if isIdent(key) then
 					setPureEmitted(i.a, ("%s:%s"):format(objText, key), { namecall = true })
-					if anchor and i.b ~= i.a then
+					if anchor then
 						reg[i.a].home = anchor
 						declared[i.a], declaredLv[i.a] = true, anchorLv
 					end
@@ -2737,7 +2737,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 					local found
 					for j = thenStart, hasElse and elseEndIdx or thenEnd do
 						local op = ins[j]
-						if writes(op, r) then
+						if writes(op, r) and op.name ~= "NAMECALL" then
 							local kind
 							if op.name == "LOADN" then kind = "number"
 							elseif op.name == "LOADB" then kind = "boolean"
@@ -2745,6 +2745,19 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 								local k = proto.k[(op.name == "LOADK" and op.d or op.aux) + 1]
 								kind = k and (k.kind == "number" and "number" or k.kind == "string" and "string" or k.kind == "bool" and "boolean")
 							elseif op.name == "CONCAT" then kind = "string"
+							elseif (op.name == "CALL" or op.name == "CALLFB") and op.a == r and op.c == 2 then
+								for back = j - 1, math.max(thenStart, j - 16), -1 do
+									local prior = ins[back]
+									if prior.name == "NAMECALL" and prior.a == r then
+										local method = proto.k[prior.aux + 1]
+										method = method and method.value
+										if method == "format" or method == "upper" or method == "lower" or method == "rep"
+											or method == "sub" or method == "reverse" then
+											kind = "string"
+										end
+										break
+									end
+								end
 							end
 							if not kind or (found and found ~= kind) then return nil end
 							found = kind
@@ -3505,7 +3518,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.0.2")
+print("Version : 1.0.3")
 
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
