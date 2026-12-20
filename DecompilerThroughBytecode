@@ -1053,7 +1053,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		local fields = entry.fields
 		if #fields == 0 then return "{}" end
 		local flat = "{ " .. table.concat(fields, ", ") .. " }"
-		if #fields <= 3 and #flat <= 88 and not flat:find("\n", 1, true) then return flat end
+		local keyed = false
+		for _, field in ipairs(fields) do
+			if field:match("^[%a_][%w_]* = ") or field:match("^%[") then
+				keyed = true
+				break
+			end
+		end
+		if not keyed and #fields <= 3 and #flat <= 88 and not flat:find("\n", 1, true) then return flat end
 		local pad = ("\t"):rep(level)
 		local lines = {"{"}
 		for _, field in ipairs(fields) do
@@ -1086,7 +1093,12 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			end
 			if not (atPc and hasLaterMention(atPc, r)) then
 				local text = renderTable(e, w_current.indent)
-				e.text = "(" .. text .. ")"
+				local name = use and use.name
+				local prefix = name and (((name == "GETTABLEKS" or name == "GETTABLE" or name == "GETTABLEN" or name == "GETUDATAKS"
+					or name == "NAMECALL" or name == "NAMECALLUDATA" or name == "SETTABLEKS" or name == "SETTABLE"
+					or name == "SETTABLEN" or name == "SETUDATAKS") and use.b == r)
+					or ((name == "CALL" or name == "CALLFB") and use.a == r))
+				e.text = (prefix or not use) and ("(" .. text .. ")") or text
 				e.pure = true
 				e.emitted = true
 				return e.text
@@ -1522,10 +1534,25 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			and (op.name == "GETGLOBAL" or op.name == "GETUPVAL" or op.name == "GETTABLEKS"
 				or op.name == "GETTABLE" or op.name == "GETTABLEN" or op.name == "CALL" or op.name == "CALLFB")
 			and directUse(index, r) then
-			local consumer = ins[index + 1]
-			if (op.name == "CALL" or op.name == "CALLFB") and consumer and
-				(consumer.name == "RETURN" or consumer.name == "CALL" or consumer.name == "CALLFB" or consumer.name:match("^LOAD")) then
-				text = "(" .. text .. ")"
+			if op.name == "CALL" or op.name == "CALLFB" then
+				local consumer
+				for j = index + 1, math.min(n, index + 64) do
+					if readsRegister(ins[j], r) then consumer = ins[j] break end
+				end
+				local tail = false
+				if consumer then
+					local cname = consumer.name
+					if (cname == "CALL" or cname == "CALLFB") and r ~= consumer.a then
+						tail = consumer.b == 0 or r == consumer.a + consumer.b - 1
+					elseif cname == "RETURN" then
+						tail = consumer.b == 0 or r == consumer.a + consumer.b - 2
+					elseif cname == "SETLIST" then
+						tail = true
+					end
+				end
+				if tail or not consumer then
+					text = "(" .. text .. ")"
+				end
 			end
 			pure = true
 			orderedValue = true
@@ -3498,27 +3525,30 @@ end
 local function safeDecompile(bytecode, moduleName)
 	local ok, source, status = pcall(decompile, bytecode, moduleName)
 	if not ok then
+		print("Version : 1.0.4")
 		return blockComment("MORAL crashed: " .. tostring(source)), "MORAL crashed: " .. tostring(source)
 	end
 	if type(source) ~= "string" then
+		print("Version : 1.0.4")
 		return blockComment("MORAL: " .. tostring(status)), tostring(status)
 	end
 	local trimmed = source:gsub("^%s+", ""):gsub("%s+$", "")
 	if trimmed == "" or trimmed == "return" then
+		print("Version : 1.0.4")
 		return "", "MORAL | empty script"
 	end
 	local compile = loadstring or load
 	if compile and source:match("%S") then
 		local called, chunk, message = pcall(compile, source)
 		if called and chunk == nil and message ~= nil then
+			print("Version : 1.0.4")
 			return blockComment("MORAL output did not compile: " .. tostring(message) .. "\n\n" .. source),
 				"MORAL output did not compile: " .. tostring(message)
 		end
 	end
+	print("Version : 1.0.4")
 	return source, status
 end
-
-print("Version : 1.0.3")
 
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
