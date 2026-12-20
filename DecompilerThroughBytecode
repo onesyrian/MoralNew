@@ -774,6 +774,22 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			if key and isIdent(key.value) then nameCounters[key.value] = 1 end
 		end
 	end
+	local globalNames = {}
+	for _, global in ipairs(proto.k) do
+		if global.kind == "import" and global.iid then
+			local first = decodeImport(proto, global.iid):match("^[%w_]+")
+			if first then globalNames[first] = true end
+		end
+	end
+	for _, i in ipairs(ins) do
+		if i.name == "GETGLOBAL" or i.name == "SETGLOBAL" then
+			local key = proto.k[i.aux + 1]
+			if key and type(key.value) == "string" then globalNames[key.value] = true end
+		end
+	end
+	local function isLocalName(name)
+		return isIdent(name) and not KNOWN_GLOBALS[name] and not globalNames[name]
+	end
 	local n = #ins
 	local lastPc = ins[n] and ins[n].pc or 0
 
@@ -1253,6 +1269,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		local index = atPc and pcToIdx[atPc]
 		local op = index and ins[index]
 		local live = op and findLocalVar(r, atPc + op.len - 1)
+		if declared[r] and reg[r] and not isLocalName(reg[r].text) then
+			declared[r], declaredLv[r] = nil, nil
+		end
 		if declared[r] and reg[r] and reg[r].sealed and not (live and declaredLv[r] == live) then
 			declared[r], declaredLv[r] = nil, nil
 			reg[r] = nil
@@ -1587,6 +1606,17 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				childUpvalNames[idx] = nm
 			else
 				flush(w, cap.b, atPc)
+				local entry = reg[cap.b]
+				if entry and entry.text and not (declared[cap.b] and isLocalName(entry.text)) then
+					local root = entry.text:match("^([%a_][%w_]*)[%w_%.]*$")
+					local constant = entry.text == "nil" or entry.text == "true" or entry.text == "false"
+						or tonumber(entry.text) or entry.text:match('^"[^"]*"$')
+					if ctype == 1 or not (constant or (root and KNOWN_GLOBALS[root])) then
+						local nm = regname(cap.b, atPc, entry.text)
+						w:put("local " .. nm .. " = " .. entry.text)
+						setDeclaredDirect(cap.b, nm, atPc)
+					end
+				end
 				if reg[cap.b] then
 					if ctype == 1 then
 						reg[cap.b].captured = true
@@ -2282,7 +2312,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 				if not left or not right then return nil end
 				node = function() return "(" .. left() .. " " .. ARITH[name] .. " " .. right() .. ")" end
-			elseif (name == "CALL" or name == "CALLFB") and op.b > 0 and op.c == 2 and j == last then
+			elseif (name == "CALL" or name == "CALLFB") and op.b > 0 and op.c == 2
+				and (j == last or (j == last - 1 and ins[last].name == "MOVE" and ins[last].b == slot)) then
 				local callee, args = take(slot), {}
 				if not callee then return nil end
 				for r = slot + (methods[slot] and 2 or 1), slot + op.b - 1 do
@@ -2350,7 +2381,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			end
 			local lv = findLocalVar(dest, ins[join].pc)
 			local old = reg[dest]
-			local reuse = declared[dest] and (old.joined or old.captured or (activeLoop and activeLoop.carried[dest])
+			local reuse = declared[dest] and old and isLocalName(old.text) and (old.joined or old.captured or (activeLoop and activeLoop.carried[dest])
 				or (lv and lv == declaredLv[dest]))
 			local hint = b == "{}" and "Options" or "SelectedValue"
 			local nm = reuse and old.text or lv and nameForLocvar(lv)
@@ -2429,10 +2460,11 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 							declared[r] = true
 							declaredLv[r] = born
 							reg[r] = { text = nm, pure = true, emitted = true }
-						elseif not declared[r] then
+						elseif not (declared[r] and reg[r] and isLocalName(reg[r].text)) then
+						local current = reg[r] and get(r, i.pc)
 						local nm = (r == exportReg and exportPc and exportPc >= i.pc and exportPc < ins[afterIdx].pc)
 							and exportIdentifier() or regname(r, i.pc)
-						w:put("local " .. nm)
+						w:put("local " .. nm .. ((current and current ~= "nil") and (" = " .. current) or ""))
 						declared[r] = true
 						declaredLv[r] = nil
 						reg[r] = { text = nm, pure = true, emitted = true }
@@ -2624,12 +2656,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		flushAll(w, atPc)
 		local joined = {}
 		for r in pairs(collectBranchWrites(first, last)) do
-			if reg[r] and (reg[r].captured or reg[r].joined) and declared[r] then
+			local named = declared[r] and reg[r] and isLocalName(reg[r].text)
+			if reg[r] and (reg[r].captured or reg[r].joined) and named then
 				joined[r] = true
 			elseif liveFrom(exitIdx, r) then
-				if not declared[r] then
+				if not named then
+					local current = reg[r] and get(r, atPc)
 					local nm = regname(r, atPc)
-					w:put("local " .. nm)
+					w:put("local " .. nm .. ((current and current ~= "nil") and (" = " .. current) or ""))
 					declared[r], declaredLv[r] = true, nil
 					reg[r] = { text = nm, pure = true, emitted = true }
 				end
