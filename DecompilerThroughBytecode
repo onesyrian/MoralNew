@@ -1091,7 +1091,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				reg[r], declared[r], declaredLv[r] = nil, nil, nil
 				return text
 			end
-			if not (atPc and hasLaterMention(atPc, r)) then
+			if not (atPc and (not pcToIdx[atPc] or liveFrom(pcToIdx[atPc] + 1, r))) then
 				local text = renderTable(e, w_current.indent)
 				local name = use and use.name
 				local prefix = name and (((name == "GETTABLEKS" or name == "GETTABLE" or name == "GETTABLEN" or name == "GETUDATAKS"
@@ -1153,6 +1153,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		if op == "IDIV" then return i2.b == r or i2.c == r end
 		if op == "IDIVK" then return i2.b == r end
 		if op == "SUBRK" or op == "DIVRK" then return i2.c == r end
+		if (op == "CALL" or op == "CALLFB" or op == "RETURN") and i2.b == 0 and pcToIdx then
+			local at = pcToIdx[i2.pc]
+			local producer = at and ins[at - 1]
+			if producer and (((producer.name == "CALL" or producer.name == "CALLFB") and producer.c == 0)
+				or (producer.name == "GETVARARGS" and producer.b == 0)) then
+				return r >= i2.a and r <= producer.a
+			end
+		end
 		if op == "CALL" or op == "CALLFB" then
 			return r >= i2.a and (i2.b == 0 or r < i2.a + i2.b)
 		elseif op == "RETURN" then
@@ -1296,14 +1304,16 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	end
 
 	local function argumentUse(index, r)
-		for j = index + 1, math.min(n, index + 48) do
+		for j = index + 1, math.min(n, index + 4096) do
 			local op = ins[j]
 			local name = op.name
-			if isLeader[op.pc] or isBranchy(name) or name == "RETURN" or name == "CAPTURE" or name == "CLOSEUPVALS"
+			if isLeader[op.pc] or isBranchy(name) or name == "RETURN" or name == "CLOSEUPVALS"
 				or name == "SETGLOBAL" or name == "SETUPVAL" then
 				return false
 			end
-			if not bcread.FASTCALLC[name] then
+			if name == "CAPTURE" then
+				if readsRegister(op, r) then return false end
+			elseif not bcread.FASTCALLC[name] then
 				if readsRegister(op, r) then
 					if name ~= "CALL" and name ~= "CALLFB" then return false end
 					return writes(op, r) or not liveFrom(j + 1, r)
@@ -1530,6 +1540,21 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			reg[r] = {text = nm, pure = true, emitted = true, reassigned = existing or nil}
 			return
 		end
+		if op and (op.name == "CALL" or op.name == "CALLFB") and not declared[r] and not live
+			and text:match("^require%(.*%)$") then
+			local reader
+			for j = index + 1, math.min(n, index + 64) do
+				if readsRegister(ins[j], r) then reader = ins[j] break end
+				if writes(ins[j], r) then break end
+			end
+			if reader and reader.b == r and (reader.name == "GETTABLEKS" or reader.name == "GETTABLE"
+				or reader.name == "GETTABLEN" or reader.name == "NAMECALL") then
+				if reg[r] and not reg[r].pure and not reg[r].emitted then flush(w, r, atPc) end
+				reg[r] = { text = text, pure = false, emitted = false }
+				flush(w, r, atPc)
+				return
+			end
+		end
 		if op and not pure and not declared[r] and not findLocalVar(r, atPc)
 			and (op.name == "GETGLOBAL" or op.name == "GETUPVAL" or op.name == "GETTABLEKS"
 				or op.name == "GETTABLE" or op.name == "GETTABLEN" or op.name == "CALL" or op.name == "CALLFB")
@@ -1555,7 +1580,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 			end
 			pure = true
-			orderedValue = true
+			orderedValue = op.name == "CALL" or op.name == "CALLFB" or nil
 		end
 		if declared[r] then
 			local newLv = atPc and findLocalVar(r, atPc)
@@ -1733,7 +1758,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 			end
 		end
-		if hasLaterMention(pc, r) then
+		if not pcToIdx[pc] or liveFrom(pcToIdx[pc] + 1, r) then
 			local use = byPc[pc]
 			local key = use and use.name == "SETTABLEKS" and proto.k[use.aux+1]
 			local base = key and isIdent(key.value) and key.value or "Capture"
@@ -2189,7 +2214,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				multretFrom = nil
 
 				local callText = ("%s(%s)"):format(funcText, table.concat(args, ", "))
-				if #callText > 110 and #args > 1 then
+				if #callText > 110 and #args > 1 and not table.concat(args, ""):find("\n", 1, true) then
 					local pad = ("\t"):rep(w.indent)
 					callText = funcText .. "(\n" .. pad .. "\t" .. table.concat(args, ",\n" .. pad .. "\t") .. "\n" .. pad .. ")"
 				end
@@ -3384,6 +3409,7 @@ function M.decompile(root, allProtos, version, moduleName)
 		if #issues > 0 then
 			result = ("-- Partial reconstruction: %d marked site(s). First issue in %s.\n"):format(#issues, issues[1]) .. result
 		end
+		result = result:gsub("[ \t]+\n", "\n"):gsub("[ \t]+$", "")
 		return result .. "\n"
 	end
 	error(tostring(result), 0)
@@ -3525,23 +3551,19 @@ end
 local function safeDecompile(bytecode, moduleName)
 	local ok, source, status = pcall(decompile, bytecode, moduleName)
 	if not ok then
-		print("Version : 1.0.4")
 		return blockComment("MORAL crashed: " .. tostring(source)), "MORAL crashed: " .. tostring(source)
 	end
 	if type(source) ~= "string" then
-		print("Version : 1.0.4")
 		return blockComment("MORAL: " .. tostring(status)), tostring(status)
 	end
 	local trimmed = source:gsub("^%s+", ""):gsub("%s+$", "")
 	if trimmed == "" or trimmed == "return" then
-		print("Version : 1.0.4")
 		return "", "MORAL | empty script"
 	end
 	local compile = loadstring or load
 	if compile and source:match("%S") then
 		local called, chunk, message = pcall(compile, source)
 		if called and chunk == nil and message ~= nil then
-			print("Version : 1.0.4")
 			return blockComment("MORAL output did not compile: " .. tostring(message) .. "\n\n" .. source),
 				"MORAL output did not compile: " .. tostring(message)
 		end
@@ -3549,8 +3571,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.0.4")
-
+print("Version : 1.1.0")
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
 })
