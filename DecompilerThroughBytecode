@@ -2984,6 +2984,20 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	-- proto ends with one) becomes the script's own top-level return.
 	local isRoot = (protoIndex == rootIndex)
 	if isRoot then
+		-- Keep a no-value return when it is the entire executable body.
+		-- Unused operand bytes can be nonzero.
+		local last = ins[n]
+		if last and last.name == "RETURN" and last.b == 1 then
+			local empty = true
+			for j = 1, n - 1 do
+				local op = ins[j].name
+				if op ~= "PREPVARARGS" and op ~= "NOP" and op ~= "COVERAGE" then
+					empty = false
+					break
+				end
+			end
+			if empty then return "return" end
+		end
 		if n > 0 then
 			emitRegion(w, 1, n)
 		end
