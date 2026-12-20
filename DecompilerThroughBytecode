@@ -610,6 +610,24 @@ local function isIdent(s)
 	return not reserved[s] and type(s) == "string" and s:match("^[%a_][%w_]*$") ~= nil
 end
 
+local COMPOUND_OPS = { ["+"] = true, ["-"] = true, ["*"] = true, ["/"] = true, ["//"] = true, ["%"] = true, ["^"] = true, [".."] = true }
+local function assignText(name, text)
+	if type(name) == "string" and type(text) == "string" and text:sub(1, #name + 2) == "(" .. name .. " " and text:sub(-1) == ")" then
+		local op, rest = text:sub(#name + 3, -2):match("^(%S+) (.+)$")
+		if op and COMPOUND_OPS[op] then
+			local depth = 0
+			for c in rest:gmatch("[()]") do
+				depth += c == "(" and 1 or -1
+				if depth < 0 then break end
+			end
+			if depth == 0 then
+				return name .. " " .. op .. "= " .. rest
+			end
+		end
+	end
+	return name .. " = " .. text
+end
+
 local function decodeImport(proto, iid)
 	local count = math.floor(iid / (2 ^ 30))
 	local id0 = math.floor(iid / (2 ^ 20)) % 1024
@@ -1315,6 +1333,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				if readsRegister(op, r) then return false end
 			elseif not bcread.FASTCALLC[name] then
 				if readsRegister(op, r) then
+					if (name == "NAMECALL" or name == "NAMECALLUDATA") and op.b == r then
+						return writes(op, r) or not liveFrom(j + 1, r)
+					end
 					if name ~= "CALL" and name ~= "CALLFB" then return false end
 					return writes(op, r) or not liveFrom(j + 1, r)
 				end
@@ -1325,7 +1346,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				else
 					target = op.a
 				end
-				if target <= r or declared[target] or findLocalVar(target, op.pc + op.len - 1) then return false end
+				if target <= r or anchorOf(target) or findLocalVar(target, op.pc + op.len - 1) then return false end
 			end
 		end
 		return false
@@ -1355,7 +1376,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				return anchorOf(op.a) ~= nil and not liveFrom(j + 1, r)
 			end
 			if (op.name == "GETTABLEKS" or op.name == "GETTABLE" or op.name == "GETTABLEN"
-				or op.name == "NAMECALL" or op.name == "NAMECALLUDATA" or op.name == "SETTABLEKS") and readsRegister(op, r) then
+				or op.name == "NAMECALL" or op.name == "NAMECALLUDATA" or op.name == "SETTABLEKS"
+				or op.name == "LENGTH" or op.name == "NOT" or op.name == "MINUS" or ARITH[op.name]) and readsRegister(op, r) then
 				return writes(op, r) or not liveFrom(j + 1, r)
 			end
 			if isBranchy(op.name) and readsRegister(op, r) then
@@ -1528,7 +1550,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		if live and isIdent(live.name) and declared[r] and reg[r] and (reg[r].joined or reg[r].captured) then
 			local nm = reg[r].text
-			w:put(nm .. " = " .. text)
+			w:put(assignText(nm, text))
 			reg[r] = { text = nm, pure = true, emitted = true, joined = reg[r].joined, captured = reg[r].captured, reassigned = true }
 			return
 		end
@@ -1603,15 +1625,31 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 			end
 			local nm = (reg[r] and reg[r].text) or regname(r, atPc)
-			w:put(nm .. " = " .. text)
+			w:put(assignText(nm, text))
 			reg[r] = {text = nm, pure = true, emitted = true, joined = reg[r].joined, captured = reg[r].captured, reassigned = true}
 			return
+		end
+		local calleeValue = nil
+		if op and index and (op.name == "GETUPVAL" or op.name == "GETGLOBAL" or op.name == "GETIMPORT")
+			and text:match("^[%a_][%w_]*$") and not declared[r] then
+			for j = index + 1, math.min(n, index + 4096) do
+				local later = ins[j]
+				if readsRegister(later, r) then
+					if (later.name == "CALL" or later.name == "CALLFB") and later.a == r
+						and (writes(later, r) or not liveFrom(j + 1, r)) then
+						calleeValue = true
+						pure = true
+					end
+					break
+				end
+				if writes(later, r) or later.name == "RETURN" then break end
+			end
 		end
 		local old = reg[r]
 		if old and not old.pure and not old.emitted then
 			flush(w, r, atPc)
 		end
-		reg[r] = { text = text, pure = pure, emitted = false, ordered = orderedValue }
+		reg[r] = { text = text, pure = pure, emitted = false, ordered = orderedValue, callee = calleeValue }
 		if fieldArithmetic[atPc] then
 			local nextOp = ins[index+1]
 			local single = nextOp and not isLeader[nextOp.pc] and readsRegister(nextOp, r)
@@ -1641,7 +1679,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			return
 		end
 		if e.home then
-			w:put(e.home.text .. " = " .. e.text)
+			w:put(assignText(e.home.text, e.text))
 			reg[r] = e.home
 			declared[r] = true
 			return
@@ -1680,11 +1718,13 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		declared[r] = true
 	end
 
-	local function flushAll(w, atPc, condition)
+	local function flushAll(w, atPc, condition, keep)
 		local index = pcToIdx[atPc]
 		local target = condition and pcToIdx[jumpTarget(condition.pc, condition.d)]
 		for r = 0, proto.maxstacksize - 1 do
-			if reg[r] and not reg[r].emitted then
+			if keep and keep[r] and reg[r] and not reg[r].emitted then
+				reg[r].pure = true
+			elseif reg[r] and not reg[r].emitted then
 				local e = reg[r]
 				local testOnly = condition and target and e.pure and readsRegister(condition, r)
 					and not liveFrom(index + 1, r) and not liveFrom(target, r)
@@ -1702,7 +1742,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	local function settlePending(w, op, atPc)
 		for r = 0, proto.maxstacksize - 1 do
 			local e = reg[r]
-			if e and not e.emitted and not e.tablelit and not e.inlineField and not readsRegister(op, r) then
+			if e and not e.emitted and not e.tablelit and not e.inlineField and not e.callee and not readsRegister(op, r) then
 				local risky = not e.pure or e.ordered
 				if not risky and e.text then
 					for s = 0, proto.maxstacksize - 1 do
@@ -2077,7 +2117,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			if name == "CLOSEUPVALS" then
 				for r = i.a, proto.maxstacksize - 1 do
 					if reg[r] and reg[r].captured then
-						reg[r], declared[r], declaredLv[r] = nil, nil, nil
+						reg[r].captured = nil
+						reg[r].sealed = true
 					end
 				end
 			elseif name == "NOP" or name == "BREAK" or name == "COVERAGE" or name == "PREPVARARGS"
@@ -2106,13 +2147,13 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				if not isIdent(name2) then name2 = ("getfenv()[%q]"):format(name2) end
 				local value = get(i.a, pc)
 				flushDependents(w, nil, name2, pc)
-				w:put(name2 .. " = " .. value)
+				w:put(assignText(name2, value))
 			elseif name == "GETUPVAL" then
 				set(w, i.a, upvalsNamed[i.b] or ("Up" .. i.b), false, pc, true)
 			elseif name == "SETUPVAL" then
 				local value = get(i.a, pc)
 				flushDependents(w, nil, upvalsNamed[i.b], pc)
-				w:put((upvalsNamed[i.b] or ("Up" .. i.b)) .. " = " .. value)
+				w:put(assignText(upvalsNamed[i.b] or ("Up" .. i.b), value))
 			elseif name == "GETIMPORT" then
 				local e = proto.k[i.d + 1]
 				set(w, i.a, decodeImport(proto, e.iid), true, pc, true)
@@ -2783,7 +2824,29 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 						reg[r] = nil
 					end
 				end
-				flushAll(w, i.pc, i)
+				local keep = {}
+				local regionEnd = afterIdx - 1
+				local mutates, hasCall = false, false
+				for j = fromIdx, regionEnd do
+					local name = ins[j].name
+					if name == "SETUPVAL" or name == "SETGLOBAL" or name == "CAPTURE" then mutates = true end
+					if name == "CALL" or name == "CALLFB" or name:match("^SET") then hasCall = true end
+				end
+				if not mutates then
+					for r = 0, proto.maxstacksize - 1 do
+						local e = reg[r]
+						local text = e and not e.emitted and not e.tablelit and not e.home and not e.exportName and e.text
+						local simple = text and (text:match("^[%a_][%w_]*$") or (not hasCall and text:match("^[%a_][%w_]*[%.%w_]*$")))
+						if simple and not branchWrites[r] and not declared[r] and liveFrom(afterIdx, r) then
+							local touched = false
+							for j = fromIdx, regionEnd do
+								if readsRegister(ins[j], r) or writes(ins[j], r) then touched = true break end
+							end
+							if not touched then keep[r] = true end
+						end
+					end
+				end
+				flushAll(w, i.pc, i, keep)
 
 				local function armType(r)
 					local found
@@ -3571,7 +3634,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.1.0")
+print("Version : 1.1.1")
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
 })
