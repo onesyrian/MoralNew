@@ -1849,7 +1849,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		for r = 0, proto.maxstacksize - 1 do
 			local e = reg[r]
 			if e and not e.emitted and not e.tablelit and not e.inlineField and not e.callee and not readsRegister(op, r) then
-				local risky = not e.pure or e.ordered
+				local risky = not e.pure or e.ordered or e.volatile
 				if not risky and e.text then
 					for s = 0, proto.maxstacksize - 1 do
 						local c = reg[s]
@@ -2271,7 +2271,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				flushDependents(w, nil, name2, pc)
 				w:put(assignText(name2, value))
 			elseif name == "GETUPVAL" then
-				set(w, i.a, upvalsNamed[i.b] or ("Up" .. i.b), upvalStable ~= nil and upvalStable[i.b + 1] == true, pc, true)
+				local stableUp = upvalStable ~= nil and upvalStable[i.b + 1] == true
+				set(w, i.a, upvalsNamed[i.b] or ("Up" .. i.b), true, pc, true)
+				if not stableUp and reg[i.a] and not reg[i.a].emitted then reg[i.a].volatile = true end
 			elseif name == "SETUPVAL" then
 				local value = get(i.a, pc)
 				flushDependents(w, nil, upvalsNamed[i.b], pc)
@@ -2885,6 +2887,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		return result
 	end
 
+	local valueChain
 	local function tryChoice(first, last, body, alt, condition)
 		local branch = ins[alt - 1]
 		if not branch or (branch.name ~= "JUMPIF" and branch.name ~= "JUMPIFNOT") then return nil end
@@ -2907,9 +2910,68 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 				return nil
 			end
-			return armExpression(start, join - 1, dest, join)
+			return armExpression(start, join - 1, dest, join) or valueChain(start, join, dest)
 		end
 		local fallback = alternatives(alt, 0)
+		if (not value or not fallback) and branch.name == "JUMPIF" and alt - 2 >= body
+			and not (reg[dest] and reg[dest].captured) and not (activeLoop and activeLoop.carried[dest]) then
+			local function inside(from, to, limit)
+				for j = from, to do
+					local target = branchDest(ins[j])
+					if target and (target < from or target > limit) then return false end
+					if ins[j].name == "RETURN" then return false end
+				end
+				return true
+			end
+			local test = ins[first]
+			local selfGuard = test.name == "JUMPIFNOT" and test.a == dest and body == first + 1
+			if inside(body, alt - 2, alt - 1) and inside(alt, join - 1, join) and (selfGuard or not liveFrom(body, dest)) then
+				return {kind = "choiceblock", consume = join - first, render = function(w)
+					flushAll(w, test.pc, test, stableKeep(first, join - 1))
+					local old = reg[dest]
+					local initial = selfGuard and old and get(dest, test.pc) or nil
+					local guard = not selfGuard and condition() or nil
+					local lv = findLocalVar(dest, ins[join].pc)
+					local reuse = declared[dest] and old and isLocalName(old.text) and (old.joined or old.captured) and old.text
+					local nm = reuse or (lv and nameForLocvar(lv)) or regname(dest, ins[join].pc)
+					if not reuse then
+						w:put("local " .. nm .. (initial and initial ~= nm and (" = " .. initial) or ""))
+					elseif initial and initial ~= nm then
+						w:put(nm .. " = " .. initial)
+					elseif not initial then
+						w:put(nm .. " = nil")
+					end
+					declared[dest], declaredLv[dest] = true, lv
+					local function arm()
+						reg[dest] = {text = nm, pure = true, emitted = true, joined = true}
+					end
+					arm()
+					local restore = snapshot()
+					local function settle(lastIdx)
+						local e = reg[dest]
+						if e and e.text ~= nm then
+							w:put(nm .. " = " .. get(dest, ins[lastIdx].pc))
+						end
+					end
+					w:put("if " .. (guard or nm) .. " then")
+					w.indent += 1
+					emitRegion(w, body, alt - 2)
+					settle(alt - 2)
+					restore()
+					arm()
+					w.indent -= 1
+					w:put("end")
+					w:put("if not " .. nm .. " then")
+					w.indent += 1
+					emitRegion(w, alt, join - 1)
+					settle(join - 1)
+					restore()
+					arm()
+					w.indent -= 1
+					w:put("end")
+				end}
+			end
+		end
 		if not value or not fallback then return nil end
 		return {kind = "choice", consume = join - first, render = function(w)
 			local test = ins[first]
@@ -2976,6 +3038,109 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		return clean and result
 	end
 
+	local function compareArm(first, last, dest)
+		local cmp, hi, lo = ins[last - 2], ins[last - 1], ins[last]
+		if not cmp or last - 2 < first or not isTest(cmp) or cmp.name == "JUMPIF" or cmp.name == "JUMPIFNOT" then return nil end
+		if hi.name ~= "LOADB" or hi.a ~= dest or hi.c ~= 1 or lo.name ~= "LOADB" or lo.a ~= dest or lo.c ~= 0 then return nil end
+		if findIdx(jumpTarget(cmp.pc, cmp.d)) ~= last or hi.b == lo.b then return nil end
+		for j = first, last - 3 do
+			if isBranchy(ins[j].name) or (j > first and isLeader[ins[j].pc]) or writes(ins[j], dest) then return nil end
+		end
+		local negate = hi.b == 0
+		local function body(w)
+			if first <= last - 3 then emitStraight(w, first, last - 3) end
+			return renderCond(cmp, not negate)
+		end
+		if not trialRun(body) then return nil end
+		return function() return body(w_current) end
+	end
+
+	local function unwrapParens(text)
+		if text:sub(1, 1) == "(" and text:sub(-1) == ")" then
+			local depth, closes = 0, nil
+			for k = 1, #text do
+				local c = text:sub(k, k)
+				if c == "(" then depth += 1 elseif c == ")" then depth -= 1 if depth == 0 then closes = k break end end
+			end
+			if closes == #text and not text:find('"', 1, true) then
+				local inner = text:sub(2, -2)
+				if not topLevelHas(inner, "and") and not topLevelHas(inner, "or") then return inner end
+			end
+		end
+		return text
+	end
+
+	local function buildChain(parts, ops)
+		local function word(opname) return opname == "JUMPIFNOT" and "and" or "or" end
+		local function wrap(text, op)
+			text = unwrapParens(text)
+			local other = op == "and" and "or" or "and"
+			if topLevelHas(text, other) then return "(" .. text .. ")" end
+			return text
+		end
+		local expr = wrap(parts[#parts], word(ops[#ops]))
+		for k = #parts - 1, 1, -1 do
+			local op = word(ops[k])
+			local rhs = expr
+			if k + 1 < #parts and word(ops[k + 1]) ~= op then rhs = "(" .. rhs .. ")" end
+			expr = wrap(parts[k], op) .. " " .. op .. " " .. rhs
+		end
+		return expr
+	end
+
+	local function valueArm(first, last, dest, join)
+		if first > last then return nil end
+		local plain = armExpression(first, last, dest, join)
+		if plain then return plain end
+		local gate = ins[first]
+		if gate and isTest(gate) and not ((gate.name == "JUMPIF" or gate.name == "JUMPIFNOT") and gate.a == dest) then
+			local alt = findIdx(jumpTarget(gate.pc, gate.d))
+			local exit = alt and ins[alt - 1]
+			if alt and alt > first + 1 and alt <= last and exit and exit.name == "JUMPIF" and exit.a == dest
+				and findIdx(jumpTarget(exit.pc, exit.d)) == join then
+				local value = armExpression(first + 1, alt - 2, dest, join)
+				local rest = value and valueChain(alt, join, dest)
+				if rest then
+					return function()
+						local guard = renderCond(gate, true)
+						if topLevelHas(guard, "or") then guard = "(" .. guard .. ")" end
+						local a = unwrapParens(value())
+						if topLevelHas(a, "or") or topLevelHas(a, "and") then a = "(" .. a .. ")" end
+						return "(" .. guard .. " and " .. a .. ") or " .. rest()
+					end
+				end
+			end
+		end
+		return compareArm(first, last, dest)
+	end
+
+	valueChain = function(start, join, dest)
+		local ops, arms = {}, {}
+		local s0 = start
+		local j = start
+		while j < join do
+			local op = ins[j]
+			if (op.name == "JUMPIF" or op.name == "JUMPIFNOT") and op.a == dest and findIdx(jumpTarget(op.pc, op.d)) == join then
+				local arm = valueArm(s0, j - 1, dest, join)
+				if arm then
+					arms[#arms + 1] = arm
+					ops[#ops + 1] = op.name
+					s0 = j + 1
+				end
+			end
+			j += 1
+		end
+		local last = valueArm(s0, join - 1, dest, join)
+		if not last then return nil end
+		arms[#arms + 1] = last
+		return function()
+			local parts = {}
+			for k, arm in ipairs(arms) do parts[k] = arm() end
+			if #parts == 1 then return parts[1] end
+			return "(" .. buildChain(parts, ops) .. ")"
+		end
+	end
+
 	local function tryAndOr(fromIdx, toIdx)
 		local test = ins[fromIdx]
 		if test.name ~= "JUMPIF" and test.name ~= "JUMPIFNOT" then return nil end
@@ -2985,80 +3150,19 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		if not liveFrom(join, dest) or declared[dest] or findLocalVar(dest, test.pc) then return nil end
 		local base = reg[dest]
 		if not base or base.tablelit or base.home or base.captured or base.joined or base.exportName then return nil end
-		local ops, arms = {test.name}, {}
+		local chain = valueChain(fromIdx + 1, join, dest)
+		if not chain then return nil end
 		local pure = base.pure
-		local start = fromIdx + 1
-		local function compareArm(first, last)
-			local cmp, hi, lo = ins[last - 2], ins[last - 1], ins[last]
-			if not cmp or last - 2 < first or not isTest(cmp) or cmp.name == "JUMPIF" or cmp.name == "JUMPIFNOT" then return nil end
-			if hi.name ~= "LOADB" or hi.a ~= dest or hi.c ~= 1 or lo.name ~= "LOADB" or lo.a ~= dest or lo.c ~= 0 then return nil end
-			if findIdx(jumpTarget(cmp.pc, cmp.d)) ~= last or hi.b == lo.b then return nil end
-			for j = first, last - 3 do
-				if isBranchy(ins[j].name) or (j > first and isLeader[ins[j].pc]) or writes(ins[j], dest) then return nil end
-			end
-			local negate = hi.b == 0
-			local function body(w)
-				if first <= last - 3 then emitStraight(w, first, last - 3) end
-				return renderCond(cmp, not negate)
-			end
-			if not trialRun(body) then return nil end
-			pure = false
-			return function() return body(w_current) end
-		end
 		for j = fromIdx + 1, join - 1 do
-			local op = ins[j]
-			if (op.name == "JUMPIF" or op.name == "JUMPIFNOT") and op.a == dest and findIdx(jumpTarget(op.pc, op.d)) == join then
-				local arm = armExpression(start, j - 1, dest, join)
-				if not arm then return nil end
-				arms[#arms + 1] = arm
-				ops[#ops + 1] = op.name
-				start = j + 1
-			end
-		end
-		for j = start, join - 1 do
 			local name = ins[j].name
-			if name == "CALL" or name == "CALLFB" or name == "NAMECALL" or name:match("^GETTABLE") then pure = false end
+			if name == "CALL" or name == "CALLFB" or name == "NAMECALL" or name:match("^GETTABLE") or isTest(ins[j]) and not (ins[j].name == "JUMPIF" or ins[j].name == "JUMPIFNOT") then pure = false end
 		end
-		local last = armExpression(start, join - 1, dest, join) or compareArm(start, join - 1)
-		if not last then return nil end
-		for k = 1, #arms do
-			for j = fromIdx + 1, join - 1 do
-				local name = ins[j].name
-				if name == "CALL" or name == "CALLFB" or name == "NAMECALL" or name:match("^GETTABLE") then pure = false end
-			end
-		end
-		arms[#arms + 1] = last
 		return {kind = "andor", consume = join - fromIdx, render = function(w)
 			local saved = reg[dest]
 			reg[dest] = nil
 			flushAll(w, test.pc, nil, stableKeep(fromIdx, join - 1))
 			reg[dest] = saved
-			local parts = {saved.text}
-			for k, arm in ipairs(arms) do parts[k + 1] = arm() end
-			local function word(opname) return opname == "JUMPIFNOT" and "and" or "or" end
-			local function wrap(text, op)
-				local other = op == "and" and "or" or "and"
-				if text:sub(1, 1) == "(" and text:sub(-1) == ")" then
-					local depth, closes = 0, nil
-					for k = 1, #text do
-						local c = text:sub(k, k)
-						if c == "(" then depth += 1 elseif c == ")" then depth -= 1 if depth == 0 then closes = k break end end
-					end
-					if closes == #text and not text:find('"', 1, true) then
-						local inner = text:sub(2, -2)
-						if not topLevelHas(inner, "and") and not topLevelHas(inner, "or") then text = inner end
-					end
-				end
-				if topLevelHas(text, other) then return "(" .. text .. ")" end
-				return text
-			end
-			local expr = wrap(parts[#parts], word(ops[#ops]))
-			for k = #parts - 1, 1, -1 do
-				local op = word(ops[k])
-				local rhs = expr
-				if k + 1 < #parts and word(ops[k + 1]) ~= op then rhs = "(" .. rhs .. ")" end
-				expr = wrap(parts[k], op) .. " " .. op .. " " .. rhs
-			end
+			local expr = buildChain({saved.text, chain()}, {test.name})
 			reg[dest] = nil
 			local uses = 0
 			for j = join, n do
@@ -3067,6 +3171,26 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			end
 			set(w, dest, "(" .. expr .. ")", pure and uses <= 1, ins[join - 1].pc)
 			if uses > 1 and reg[dest] and not reg[dest].emitted then flush(w, dest, ins[join - 1].pc) end
+		end}
+	end
+
+	local function tryValueChain(fromIdx, toIdx)
+		local gate = ins[fromIdx]
+		if not isTest(gate) then return nil end
+		local alt = findIdx(jumpTarget(gate.pc, gate.d))
+		local exit = alt and ins[alt - 1]
+		if not exit or exit.name ~= "JUMPIF" or alt <= fromIdx + 1 then return nil end
+		local dest = exit.a
+		local join = findIdx(jumpTarget(exit.pc, exit.d))
+		if not join or join <= alt or join > toIdx + 1 or not liveFrom(join, dest) or declared[dest] or findLocalVar(dest, gate.pc) then return nil end
+		if (gate.name == "JUMPIF" or gate.name == "JUMPIFNOT") and gate.a == dest then return nil end
+		local arm = valueArm(fromIdx, join - 1, dest, join)
+		if not arm then return nil end
+		return {kind = "valuechain", consume = join - fromIdx, render = function(w)
+			flushAll(w, gate.pc, nil, stableKeep(fromIdx, join - 1))
+			local text = arm()
+			reg[dest] = nil
+			set(w, dest, text:sub(1, 1) == "(" and text or ("(" .. text .. ")"), false, ins[join - 1].pc)
 		end}
 	end
 
@@ -3089,6 +3213,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		local choice = tryChoice(fromIdx, toIdx, thenStart, elseStartIdx, fallthrough)
 		if choice then return choice end
+		local valueRun = tryValueChain(fromIdx, toIdx)
+		if valueRun then return valueRun end
 		local thenEnd = elseStartIdx - 1
 		local lastThen = ins[thenEnd]
 		local hasElse = false
@@ -4202,7 +4328,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.2.1")
+print("Version : 1.2.3")
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
 })
