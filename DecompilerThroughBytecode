@@ -717,6 +717,7 @@ local function pascalCase(name)
 	return isIdent(value) and value or "Result"
 end
 
+local NameBases, AnonymousNames, RealNames = {}, {}, {}
 local function uniqueName(base, counters)
 	base = pascalCase(base)
 	local n = counters[base] or 0
@@ -728,6 +729,7 @@ local function uniqueName(base, counters)
 	until not counters[candidate] and not KNOWN_GLOBALS[candidate]
 	counters[base] = n
 	counters[candidate] = counters[candidate] or 1
+	NameBases[candidate] = base
 	return candidate
 end
 
@@ -923,8 +925,9 @@ inferKind = function(text)
 end
 
 local decompileProto
+local tailPlan, tailCandidates, tailSettled, tailMarked = {}, {}, {}, {}
 
-decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNames, nameCounters, moduleName, issues, upvalStable, context)
+local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon, upvalNames, nameCounters, moduleName, issues, upvalStable, context)
 	local parentNames = nameCounters
 	nameCounters = {}
 	for key, count in pairs(parentNames or {}) do nameCounters[key] = count end
@@ -966,6 +969,26 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 					end
 				end
 			end
+			do
+				local wanted = {}
+				for k, op in ipairs(ins) do
+					local t = seen[k] and branchTo(op)
+					if t then wanted[t] = true end
+				end
+				local kept, keptSeen, k = {}, {}, 1
+				while k <= #ins do
+					local op, dead, after = ins[k], ins[k + 1], ins[k + 2]
+					if seen[k] and op.name == "JUMP" and not wanted[op.pc] and dead and dead.name == "JUMP" and not seen[k + 1] and after and branchTo(op) == after.pc then
+						k += 2
+					else
+						kept[#kept + 1] = op
+						keptSeen[#kept] = seen[k]
+						k += 1
+					end
+				end
+				ins, seen = kept, keptSeen
+				for k, op in ipairs(ins) do idxOf[op.pc] = k end
+			end
 			if #ins > 0 then
 				local alive = {}
 				for k, op in ipairs(ins) do
@@ -986,9 +1009,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			end
 			for k = 1, #ins - 2 do
 				local op, jmp, nxt = ins[k], ins[k + 1], ins[k + 2]
-				if FLIP[op.name] and jmp.name == "JUMP" and branchTo(op) == nxt.pc and targeted[nxt.pc] == 1 and not targeted[jmp.pc] then
+				if (FLIP[op.name] or op.name:match("^JUMPXEQK")) and jmp.name == "JUMP" and branchTo(op) == nxt.pc and targeted[nxt.pc] == 1 and not targeted[jmp.pc] then
 					local c = table.clone(op)
-					c.name = FLIP[op.name]
+					if FLIP[op.name] then c.name = FLIP[op.name] else c.aux = op.aux >= 2 ^ 31 and op.aux - 2 ^ 31 or op.aux + 2 ^ 31 end
 					c.d = branchTo(jmp) - op.pc - 1
 					local nop = table.clone(jmp)
 					nop.name = "NOP"
@@ -1206,6 +1229,181 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			ins = out
 		end
 	end
+	do
+		local backs = {}
+		for k, op in ipairs(ins) do
+			if op.name == "JUMPBACK" then
+				local header = op.pc + op.d + 1
+				backs[header] = backs[header] or {}
+				table.insert(backs[header], k)
+			end
+		end
+		local extra = {}
+		for header, list in pairs(backs) do
+			if #list > 1 then
+				local lastBack = list[#list]
+				local outermost = header - (#list - 1) / 4096
+				for k, op in ipairs(ins) do
+					local d = op.name == "JUMPX" and "e" or bcread.JUMPD[op.name] and "d"
+					if d and op.name ~= "JUMPBACK" and op.pc + op[d] + 1 == header and (op.pc < header or k > lastBack) then
+						op[d] = outermost - op.pc - 1
+					end
+				end
+				for level = 2, #list do
+					local at = header - (level - 1) / 4096
+					local op = ins[list[level]]
+					op.d = at - op.pc - 1
+				end
+				extra[header] = #list - 1
+			end
+		end
+		if next(extra) then
+			local out = {}
+			for _, op in ipairs(ins) do
+				for level = extra[op.pc] or 0, 1, -1 do
+					local nop = table.clone(op)
+					nop.name, nop.pc, nop.len = "NOP", op.pc - level / 4096, 1 / 4096
+					out[#out + 1] = nop
+				end
+				out[#out + 1] = op
+			end
+			ins = out
+		end
+	end
+	do
+		local FLIP = {JUMPIF = "JUMPIFNOT", JUMPIFNOT = "JUMPIF", JUMPIFEQ = "JUMPIFNOTEQ", JUMPIFNOTEQ = "JUMPIFEQ",
+			JUMPIFLE = "JUMPIFNOTLE", JUMPIFNOTLE = "JUMPIFLE", JUMPIFLT = "JUMPIFNOTLT", JUMPIFNOTLT = "JUMPIFLT",
+			JUMPXEQKNIL = "JUMPXEQKNIL", JUMPXEQKB = "JUMPXEQKB", JUMPXEQKN = "JUMPXEQKN", JUMPXEQKS = "JUMPXEQKS"}
+		local function target(op)
+			if op.name == "JUMPX" then return op.pc + op.e + 1 end
+			if bcread.JUMPD[op.name] then return op.pc + op.d + 1 end
+			if op.name == "LOADB" and op.c ~= 0 then return op.pc + op.c + 1 end
+			return nil
+		end
+		local function stops(op)
+			return op and (op.name == "JUMP" or op.name == "JUMPX" or op.name == "RETURN" or op.name == "JUMPBACK" or (op.name == "LOADB" and op.c ~= 0))
+		end
+		local function scan()
+			local idxOf, incoming = {}, {}
+			for k, op in ipairs(ins) do idxOf[op.pc] = k end
+			for k, op in ipairs(ins) do
+				local t = target(op)
+				t = t and idxOf[t]
+				if t then
+					incoming[t] = incoming[t] or {}
+					table.insert(incoming[t], k)
+				end
+			end
+			return idxOf, incoming
+		end
+		local function regions(X, incoming, idxOf)
+			local found, reach = {}, X
+			for k = X, math.min(#ins, X + 120) do
+				local op = ins[k]
+				local t = target(op)
+				t = t and idxOf[t]
+				if t then
+					if t < X then break end
+					if t > reach then reach = t end
+				end
+				if reach <= k and op.name == "RETURN" then
+					found[#found + 1] = k
+					break
+				end
+				if reach <= k + 1 and ins[k + 1] and ins[k + 1].name ~= "CAPTURE" and not op.name:match("^FASTCALL") and (incoming[k + 1] or reach == k + 1) then
+					found[#found + 1] = k
+				end
+			end
+			return found
+		end
+		for _, step in ipairs(tailPlan[proto] or {}) do
+			local idxOf, incoming = scan()
+			local X = idxOf[step.pc]
+			local last = X and X + step.count - 1
+			if last and ins[last] then
+				local join = not stops(ins[last]) and last + 1 or nil
+				local copyAt, left = {}, false
+				for _, src in ipairs(incoming[X] or {}) do
+					local op = ins[src]
+					if src < X and (op.name == "JUMP" or FLIP[op.name]) and (not step.source or step.source == op.pc) then copyAt[src] = true
+					elseif src < X or src > last then left = true end
+				end
+				local out = {}
+				for k, op in ipairs(ins) do
+					if copyAt[k] then
+						local gap, delta = (ins[k + 1] and ins[k + 1].pc or op.pc + 1) - op.pc, 1
+						while delta * (step.count + 4) > gap do delta /= 2 end
+						local at, placed = op.pc, {}
+						local function put(source)
+							local c = table.clone(source)
+							c.pc, c.len = at, delta
+							at += delta
+							c.copyOf = source.copyOf or source.pc
+							out[#out + 1] = c
+							return c
+						end
+						local function aim(c, destination)
+							if c.name == "JUMPX" then c.e = destination - c.pc - 1
+							elseif c.name == "LOADB" then c.c = destination - c.pc - 1
+							else c.d = destination - c.pc - 1 end
+						end
+						if op.name ~= "JUMP" then
+							local c = put(op)
+							c.name = FLIP[op.name]
+							if op.name:match("^JUMPX") then
+								c.aux = op.aux >= 2 ^ 31 and op.aux - 2 ^ 31 or op.aux + 2 ^ 31
+							end
+							aim(c, ins[k + 1].pc)
+						end
+						for j = X, last do
+							if not bcread.FASTCALLC[ins[j].name] then placed[j] = put(ins[j]) else placed[j] = false end
+						end
+						for j = X, last do
+							local c = placed[j]
+							local t = c and target(ins[j])
+							local inner = t and idxOf[t]
+							if inner then
+								while placed[inner] == false do inner += 1 end
+								aim(c, placed[inner] and placed[inner].pc or t)
+							end
+						end
+						if join then
+							local jump = put(op)
+							jump.name = "JUMP"
+							aim(jump, ins[join].pc)
+						end
+					elseif not (not left and k >= X and k <= last and stops(ins[X - 1])) then
+						out[#out + 1] = op
+					end
+				end
+				ins = out
+			end
+		end
+		local idxOf, incoming = scan()
+		local list = {}
+		for X in pairs(incoming) do
+			local sources = {}
+			for _, src in ipairs(incoming[X]) do
+				if src < X and (ins[src].name == "JUMP" or FLIP[ins[src].name]) then sources[#sources + 1] = src end
+			end
+			if #sources > 0 and (#incoming[X] > 1 or not stops(ins[X - 1])) then
+				for _, last in ipairs(regions(X, incoming, idxOf)) do
+					local from = {}
+					for _, src in ipairs(sources) do from[#from + 1] = ins[src].copyOf or ins[src].pc end
+					list[#list + 1] = {pc = ins[X].pc, count = last - X + 1, cost = (last - X + 1) * #sources, from = from}
+					if #sources > 1 and last - X < 40 then
+						for _, src in ipairs(sources) do list[#list + 1] = {pc = ins[X].pc, count = last - X + 1, source = ins[src].pc, cost = last - X + 2, from = {ins[src].copyOf or ins[src].pc}} end
+					end
+				end
+			end
+		end
+		table.sort(list, function(x, y)
+			if x.cost ~= y.cost then return x.cost < y.cost end
+			if x.pc ~= y.pc then return x.pc < y.pc end
+			return (x.source or 0) < (y.source or 0)
+		end)
+		tailCandidates[proto] = list
+	end
 	local byPc = {}
 	for _, i in ipairs(ins) do
 		byPc[i.pc] = i
@@ -1250,6 +1448,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		if not nm then
 			nm = uniqueName(lv.name, nameCounters)
 			locvarNames[lv] = nm
+			RealNames[nm] = true
 		end
 		return nm
 	end
@@ -1534,12 +1733,12 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			e = reg[r]
 		end
 		if not e then
-			return "nil"
+			return "(nil)"
 		end
 		if e.pure and not e.emitted then
 			e.emitted = true
 		end
-		return e.text
+		return indexBase(e.text)
 	end
 
 	local REG_READ_FIELDS = {
@@ -1896,7 +2095,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		return false
 	end
 
-	local inlinePc, finalPc, fieldArithmetic = {}, {}, {}
+	local inlinePc, finalPc, fieldArithmetic, wrapPc, heldUnder = {}, {}, {}, {}, {}
 	local function inlineOperand(index, r)
 		local op, nextOp = ins[index], ins[index+1]
 		if not nextOp or isLeader[nextOp.pc] or not ARITH[nextOp.name] then return false end
@@ -1959,6 +2158,163 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		for j in pairs(used) do inlinePc[ins[j].pc] = true end
 		finalPc[ins[storeIndex - 1].pc] = true
+	end
+
+	local function planList(first, storeIndex)
+		local store = ins[storeIndex]
+		local cursor, temps, used, external, wraps = storeIndex - 1, {}, {}, {}, {}
+		local limit = math.max(first, storeIndex - 400)
+		local take
+		local function skipFast()
+			while cursor >= limit and bcread.FASTCALLC[ins[cursor].name] do cursor -= 1 end
+		end
+		local function takeMulti(low)
+			skipFast()
+			local op = ins[cursor]
+			if cursor < limit then return nil end
+			if op.name == "GETVARARGS" and op.b == 0 and op.a >= low then
+				cursor -= 1
+				return op.a
+			end
+			if (op.name == "CALL" or op.name == "CALLFB") and op.c == 0 and op.a >= low then
+				return take(op.a, true) and op.a or nil
+			end
+			return nil
+		end
+		take = function(reg, multi)
+			skipFast()
+			if cursor < limit then external[reg] = true return true end
+			local j = cursor
+			local op = ins[j]
+			local name = op.name
+			if (name == "SETLIST" and op.a == reg) or ((name == "SETTABLEKS" or name == "SETTABLEN") and op.b == reg and op.a ~= reg) then
+				local keys = {}
+				while true do
+					skipFast()
+					if cursor < limit then return false end
+					op = ins[cursor]
+					if (op.name == "NEWTABLE" or op.name == "DUPTABLE") and op.a == reg then
+						if findLocalVar(reg, op.pc + op.len - 1) then return false end
+						cursor -= 1
+						temps[reg] = true
+						return true
+					elseif (op.name == "SETTABLEKS" or op.name == "SETTABLEN") and op.b == reg and op.a > reg then
+						local key = op.name .. (op.name == "SETTABLEN" and op.c or op.aux)
+						if keys[key] then return false end
+						keys[key] = true
+						cursor -= 1
+						if not take(op.a) then return false end
+					elseif op.name == "SETLIST" and op.a == reg then
+						cursor -= 1
+						local high = op.b + op.c - 2
+						if op.c == 0 then
+							high = takeMulti(op.b)
+							if not high then return false end
+							high -= 1
+						end
+						for item = high, op.b, -1 do
+							if not take(item) then return false end
+						end
+					else
+						return false
+					end
+				end
+			end
+			if op.a ~= reg or not writes(op, reg) or findLocalVar(reg, op.pc + op.len - 1) then
+				external[reg] = true
+				return true
+			end
+			cursor = j - 1
+			temps[reg] = true
+			if name == "NEWTABLE" or name == "DUPTABLE" then return true end
+			used[j] = true
+			if name == "GETTABLEKS" or name == "GETUDATAKS" or name == "GETTABLEN"
+				or name == "MOVE" or name == "LENGTH" or name == "MINUS" or name == "NOT" then
+				return take(op.b)
+			elseif name == "GETTABLE" then
+				return take(op.c) and take(op.b)
+			elseif ARITH[name] then
+				if name == "SUBRK" or name == "DIVRK" then return take(op.c) end
+				if name:match("K$") then return take(op.b) end
+				return take(op.c) and take(op.b)
+			elseif name == "CALL" or name == "CALLFB" then
+				if op.c ~= 2 and not multi then return false end
+				if multi then used[j] = nil end
+				local base = op.a
+				local load = ins[cursor]
+				local late = cursor >= limit and load.name == "GETIMPORT" and load.a == base
+				if late and not take(base) then return false end
+				local high = base + op.b - 1
+				skipFast()
+				local before = cursor >= limit and ins[cursor]
+				local object = before and (before.name == "NAMECALL" or before.name == "NAMECALLUDATA") and before.a == base and before
+				if object then
+					cursor -= 1
+					temps[base + 1] = true
+					skipFast()
+				end
+				local tail = cursor >= limit and ins[cursor]
+				if op.b ~= 0 and tail and (tail.name == "CALL" or tail.name == "CALLFB") and tail.a == high and high > base then wraps[tail.pc] = true end
+				if op.b == 0 then
+					high = takeMulti(base + 1)
+					if not high then return false end
+					high -= 1
+				end
+				if object then
+					for arg = high, base + 2, -1 do
+						if not take(arg) then return false end
+					end
+					return take(object.b)
+				end
+				for arg = high, base + 1, -1 do
+					skipFast()
+					local method = cursor >= limit and ins[cursor]
+					if arg == base + 1 and method and (method.name == "NAMECALL" or method.name == "NAMECALLUDATA") and method.a == base then
+						cursor -= 1
+						temps[base + 1] = true
+						return take(method.b)
+					end
+					if not take(arg) then return false end
+				end
+				return late or take(base)
+			end
+			return name == "GETIMPORT" or name == "GETGLOBAL" or name == "GETUPVAL"
+				or name == "LOADK" or name == "LOADKX" or name == "LOADN" or name == "LOADNIL"
+				or (name == "LOADB" and op.c == 0)
+		end
+		local calls = false
+		for j = limit, storeIndex - 1 do
+			if ins[j].name == "CALL" or ins[j].name == "CALLFB" then calls = true break end
+		end
+		if not calls then return end
+		local high = store.b + store.c - 2
+		if store.c == 0 then
+			high = takeMulti(store.b)
+			if not high then return end
+			high -= 1
+		end
+		local lastCall = store.c ~= 0 and ins[storeIndex - 1]
+		for item = high, store.b, -1 do
+			while cursor > limit and (ins[cursor].name == "SETTABLEKS" or ins[cursor].name == "SETTABLEN") and ins[cursor].b == store.a
+				and ins[cursor].a == ins[cursor - 1].a and (ins[cursor - 1].name:match("^LOAD[KN]") or ins[cursor - 1].name == "LOADB" and ins[cursor - 1].c == 0) do
+				cursor -= 2
+			end
+			if not take(item) then return end
+		end
+		if temps[store.a] then return end
+		for reg in pairs(temps) do
+			if external[reg] or (reg < store.b and liveFrom(storeIndex + 1, reg)) then return end
+		end
+		for j in pairs(used) do inlinePc[ins[j].pc] = true end
+		for pc in pairs(wraps) do wrapPc[pc] = true end
+		if lastCall and (lastCall.name == "CALL" or lastCall.name == "CALLFB") and lastCall.a == high then
+			local more = false
+			for j = storeIndex + 1, math.min(n, storeIndex + 400) do
+				if ins[j].name == "SETLIST" and ins[j].a == store.a then more = ins[j].aux == store.aux + store.c - 1 break end
+				if isLeader[ins[j].pc] or isBranchy(ins[j].name) or writes(ins[j], store.a) then break end
+			end
+			if not more then wrapPc[lastCall.pc] = true end
+		end
 	end
 
 	local function flushDependents(w, r, name, atPc)
@@ -2050,6 +2406,10 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			reg[r] = reg[r].home
 			declared[r] = true
 		end
+		if reg[r] and reg[r].under then
+			reg[r] = reg[r].under
+			declared[r] = true
+		end
 		local anchor = anchorOf(r)
 		if anchor and index and (not live or declaredLv[r] == live) and writesBack(index, r) then
 			reg[r] = { text = text, pure = true, emitted = false, home = anchor }
@@ -2076,8 +2436,11 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				and inlineOperand(index, r))) then
 			if reg[r] and not reg[r].pure and not reg[r].emitted then flush(w, r, atPc) end
 			if finalPc[atPc] and ARITH[op.name] then text = text:sub(2, -2) end
+			if wrapPc[atPc] then text = "(" .. text .. ")" end
+			local under = declared[r] and reg[r] and reg[r].joined and reg[r] or nil
 			declared[r], declaredLv[r] = nil, nil
-			reg[r] = {text = text, pure = true, emitted = false, inlineField = true}
+			reg[r] = {text = text, pure = true, emitted = false, inlineField = true, under = under}
+			if under then heldUnder[r] = index or pcToIdx[atPc] end
 			return
 		end
 		if declared[r] and (not activeLoop or (fieldArithmetic[atPc] and not activeLoop.carried[r]))
@@ -2437,7 +2800,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 			end
 			if stable then return text end
-			if not declaredLv[r] and pcToIdx[pc] and not liveFrom(pcToIdx[pc] + 1, r) and not isCounterReg[r] then
+			if not declaredLv[r] and pcToIdx[pc] and not liveFrom(pcToIdx[pc] + 1, r) and not isCounterReg[r] and not reg[r].joined and not ins[pcToIdx[pc]].name:match("^FOR") then
 				local nextOp = ins[pcToIdx[pc] + 1]
 				if nextOp and writes(nextOp, r) and not isLeader[nextOp.pc] then
 					reg[r], declared[r], declaredLv[r] = nil, nil, nil
@@ -2501,7 +2864,15 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			and not prev:match("^%s*function%(") and s ~= "end" and not s:match("^until ") and not s:match("^else") then
 			table.insert(self.lines, "")
 		end
-		table.insert(self.lines, ("\t"):rep(self.indent) .. bareLine(s))
+		local line = bareLine(s)
+		if line:sub(1, 1) == "(" then
+			local k = #self.lines
+			while k > 0 and self.lines[k] == "" do k -= 1 end
+			local last = self.lines[k]
+			if last and not last:match("%f[%w_]then$") and not last:match("%f[%w_]do$") and not last:match("%f[%w_]else$") and not last:match("%f[%w_]repeat$")
+				and not last:match("^%s*%-%-") and not last:match("function[ %w_.:]*%b()$") then self.lines[k] = last .. ";" end
+		end
+		table.insert(self.lines, ("\t"):rep(self.indent) .. line)
 	end
 	function Writer:raw(s)
 		table.insert(self.lines, s)
@@ -2511,11 +2882,13 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	end
 
 	local function reportIssue(pc, opcode)
+		tailMarked[proto] = tailMarked[proto] or {}
+		tailMarked[proto][byPc[pc] and byPc[pc].copyOf or pc] = true
 		local label = isIdent(proto.debugname) and proto.debugname or ("prototype " .. protoIndex)
 		issues[#issues + 1] = ("%s at instruction %d (%s)"):format(label, pc, opcode)
 	end
 
-	local function childLabel(w, d, atPc, viaConstant, dest)
+	local function childLabel(w, d, atPc, viaConstant, dest, forced)
 		local fid
 		if viaConstant then
 			local kentry = proto.k[d + 1]
@@ -2533,12 +2906,13 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			return "--[[missing proto " .. tostring(fid) .. "]]"
 		end
 
-		local pc = atPc + 1
+		local after = pcToIdx[atPc] + 1
 		local captures = {}
-		while byPc[pc] and byPc[pc].name == "CAPTURE" do
-			table.insert(captures, byPc[pc])
-			pc += 1
+		while ins[after] and ins[after].name == "CAPTURE" do
+			table.insert(captures, ins[after])
+			after += 1
 		end
+		local pc = ins[after] and ins[after].pc or atPc + 1 + #captures
 
 		local use = byPc[pc]
 		local lv = findLocalVar(dest, pc - 1) or findLocalVar(dest, atPc)
@@ -2560,7 +2934,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			local key = proto.k[use.aux + 1]
 			hint = key and key.value
 		end
-		if not isIdent(hint) then
+		local anonymous = not isIdent(hint)
+		if anonymous then
 			hint = use and use.name == "CALL" and dest > use.a and "callback" or "handler"
 		end
 		if hint == "handler" or hint == "callback" then
@@ -2576,7 +2951,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		local globalKey = use and use.name == "SETGLOBAL" and use.a == dest and proto.k[use.aux + 1]
 		local globalName = globalKey and globalKey.value
 		local emitGlobal = not lv and isIdent(globalName) and not liveFrom(pcToIdx[pc] + 1, dest) and not isLeader[pc]
-		local nm = emitGlobal and globalName or useModuleName and exportIdentifier() or lv and nameForLocvar(lv) or uniqueName(hint, nameCounters)
+		local nm = forced or emitGlobal and globalName or useModuleName and exportIdentifier() or lv and nameForLocvar(lv) or uniqueName(hint, nameCounters)
+		if anonymous and not forced then AnonymousNames[nm] = true end
 		local inlineField = use and use.a == dest and use.b ~= dest and not isLeader[pc]
 			and (use.name == "SETTABLEKS" or use.name == "SETTABLEN")
 			and not liveFrom(pcToIdx[pc] + 1, dest)
@@ -2603,7 +2979,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				local entry = reg[cap.b]
 				if entry and entry.text and not (declared[cap.b] and isLocalName(entry.text)) then
 					local root = entry.text:match("^([%a_][%w_]*)[%w_%.]*$")
-					local constant = entry.text == "nil" or entry.text == "true" or entry.text == "false"
+					local constant = entry.text == "true" or entry.text == "false"
 						or tonumber(entry.text) or entry.text:match('^"[^"]*"$')
 					if ctype == 1 or not (constant or (root and KNOWN_GLOBALS[root])) then
 						local nm = regname(cap.b, atPc, entry.text)
@@ -2638,7 +3014,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		for i = 2, #childLines do
 			table.insert(out, childLines[i] == "" and "" or indentStr .. childLines[i])
 		end
-		return table.concat(out, "\n"), pc - 1 - atPc, nm, lv, emitGlobal, inlineField
+		return table.concat(out, "\n"), #captures, nm, lv, emitGlobal, inlineField
 	end
 
 	do
@@ -2685,7 +3061,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	liveCache = {}
 	isLeader = {}
 	local function markLeader(pc)
-		if pc >= 1 and pc <= lastPc then
+		if pc > -1 and pc <= lastPc then
 			isLeader[pc] = true
 		end
 	end
@@ -2944,23 +3320,84 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		return last
 	end
 
+	local function snapshotNeeded(index)
+		local op = ins[index]
+		local r, reach, reads = op.a, index, 0
+		for j = index + 1, n do
+			local use = ins[j]
+			if readsRegister(use, r) then reads += 1 end
+			local hazard
+			if op.name == "MOVE" then
+				hazard = writes(use, op.b) or (reg[op.b].captured and (use.name == "CALL" or use.name == "CALLFB"))
+			else
+				hazard = use.name == "SETUPVAL" and use.b == op.b or use.name == "CALL" or use.name == "CALLFB"
+			end
+			if hazard and reads > 0 and not writes(use, r) and liveFrom(j + 1, r) then return true end
+			if writes(use, r) and j >= reach then return false end
+			if use.name == "RETURN" and j >= reach then return false end
+			local t = branchDest(use)
+			if t and t > reach then reach = t end
+		end
+		return false
+	end
+
 	emitStraight = function(w, fromIdx, toIdx)
-		local start = fromIdx
+		local start, listStart = fromIdx, fromIdx
 		for j = fromIdx, toIdx do
 			local op = ins[j]
-			if isLeader[op.pc] then start = j end
+			if isLeader[op.pc] then start, listStart = j, j end
 			if op.name == "SETTABLEKS" or op.name == "SETUDATAKS" or op.name == "SETTABLEN" or op.name == "SETTABLE" then
 				if start < j then planStore(start, j) end
 				start = j + 1
+			elseif op.name == "SETLIST" and listStart < j then
+				planList(listStart, j)
 			end
 		end
 		local idx = fromIdx
 		local multretFrom = nil
+		local function pinCaptured(r, pc)
+			local entry = reg[r]
+			if not entry or entry.emitted or entry.home or entry.captured then return end
+			local reach = idx
+			for j = idx + 1, n do
+				local op = ins[j]
+				if op.name == "CAPTURE" and op.a == 1 and op.b == r then
+					if j < reach then
+						local live = findLocalVar(r, pc)
+						local nm = live and nameForLocvar(live) or regname(r, pc, entry.text)
+						w:put("local " .. nm .. " = " .. entry.text)
+						setDeclaredDirect(r, nm, pc)
+						reg[r].captured = true
+					end
+					return
+				end
+				if op.name == "CLOSEUPVALS" and op.a <= r and j >= reach then return end
+				if writes(op, r) and j >= reach then return end
+				local t = branchDest(op)
+				if t and t > reach then reach = t end
+			end
+		end
+		local function releaseUnder(last)
+			for r, born in pairs(heldUnder) do
+				local entry = reg[r]
+				if not entry or not entry.under then
+					heldUnder[r] = nil
+				else
+					for j = math.max(born + 1, fromIdx), last do
+						if readsRegister(ins[j], r) then
+							reg[r], declared[r], heldUnder[r] = entry.under, true, nil
+							break
+						end
+					end
+				end
+			end
+		end
 		while idx <= toIdx do
 			local i = ins[idx]
 			local name = i.name
 			local pc = i.pc
 
+			if next(heldUnder) then releaseUnder(idx - 1) end
 			local fieldValue = fieldCall(idx)
 			if exportReg and reg[exportReg] and reg[exportReg].exportName and not reg[exportReg].emitted
 				and not (fieldValue and ins[idx + 1].b == exportReg)
@@ -2988,18 +3425,37 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 
 			elseif name == "LOADNIL" then
 				set(w, i.a, "nil", true, pc, true)
+				pinCaptured(i.a, pc)
 			elseif name == "LOADB" then
 				set(w, i.a, i.b ~= 0 and "true" or "false", true, pc, true)
+				pinCaptured(i.a, pc)
 			elseif name == "LOADN" then
 				set(w, i.a, tostring(i.d), true, pc, true)
+				pinCaptured(i.a, pc)
 			elseif name == "LOADK" then
 				set(w, i.a, constText(proto, i.d), true, pc, true)
+				pinCaptured(i.a, pc)
 			elseif name == "LOADKX" then
 				set(w, i.a, constText(proto, i.aux), true, pc, true)
 			elseif name == "MOVE" then
 				local once = not operandsPure(i.b)
 				set(w, i.a, get(i.b, pc), true, pc, true)
 				markOnce(w, i.a, once, pc)
+				local moved = reg[i.a]
+				if moved and not moved.emitted and not moved.tablelit and not moved.home and moved.text and moved.text:find("[{]") then
+					local uses = 0
+					for j = idx + 1, n do
+						local op = ins[j]
+						if readsRegister(op, i.a) or (op.name == "CAPTURE" and op.a ~= 2 and op.b == i.a) then uses += 1 end
+						if (op.name:match("^SETTABLE") and op.b == i.a) or op.name == "NAMECALL" then uses += 1 end
+						if uses > 1 or (writes(op, i.a) and not isBranchy(op.name)) then break end
+					end
+					if uses > 1 then flush(w, i.a, pc) end
+				elseif moved and not moved.emitted and moved.pure and not moved.tablelit and not moved.home and not moved.inlineField
+					and declared[i.b] and reg[i.b] and moved.text == reg[i.b].text and snapshotNeeded(idx) then
+					moved.pure = false
+					flush(w, i.a, pc)
+				end
 			elseif name == "GETGLOBAL" then
 				local name2 = proto.k[i.aux + 1].value
 				local isPureGlobal = KNOWN_GLOBALS[name2] == true
@@ -3014,7 +3470,13 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			elseif name == "GETUPVAL" then
 				local stableUp = upvalStable ~= nil and upvalStable[i.b + 1] == true
 				set(w, i.a, upvalsNamed[i.b] or ("Up" .. i.b), true, pc, true)
-				if not stableUp and reg[i.a] and not reg[i.a].emitted then reg[i.a].volatile = true end
+				if not stableUp and reg[i.a] and not reg[i.a].emitted then
+					reg[i.a].volatile = true
+					if snapshotNeeded(idx) then
+						reg[i.a].pure = false
+						flush(w, i.a, pc)
+					end
+				end
 			elseif name == "SETUPVAL" then
 				local value = get(i.a, pc)
 				flushDependents(w, nil, upvalsNamed[i.b], pc)
@@ -3112,8 +3574,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 
 			elseif name == "NEWCLOSURE" or name == "DUPCLOSURE" then
-				local text, skip, nm, lv, emitGlobal, inlineField = childLabel(w, i.d, pc, name == "DUPCLOSURE", i.a)
-				if inlineField then
+				local current = declared[i.a] and reg[i.a]
+				local currentLv = findLocalVar(i.a, pc)
+				local target = current and current.emitted and isLocalName(current.text) and (current.joined or current.captured
+					or (currentLv and currentLv == declaredLv[i.a])) and current.text or nil
+				local text, skip, nm, lv, emitGlobal, inlineField = childLabel(w, i.d, pc, name == "DUPCLOSURE", i.a, target)
+				if target and not emitGlobal then
+					w:put(target .. " = " .. text)
+				elseif inlineField then
 					setPureEmitted(i.a, text, { inlineFunction = true })
 				elseif emitGlobal then
 					w:put("function " .. nm .. text:sub(9))
@@ -3132,7 +3600,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			elseif name == "NAMECALL" or name == "NAMECALLUDATA" then
 				local key = proto.k[i.aux + 1].value
 				local objText = get(i.b, pc)
-				if objText:match('^"') or objText:match("^%d") then objText = "(" .. objText .. ")" end
+				objText = indexBase(objText)
 				local anchor = reg[i.a] and reg[i.a].home or anchorOf(i.a)
 				local anchorLv = declaredLv[i.a]
 				if isIdent(key) then
@@ -3158,7 +3626,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				end
 				local args = {}
 				local isNamecall = reg[funcReg] and reg[funcReg].namecall
+				local heldBefore = declared[funcReg] and reg[funcReg]
 				local funcText = get(funcReg, pc)
+				if funcText == "nil" or funcText == "true" or funcText == "false" or tonumber(funcText) or funcText:match('^"') then funcText = "(" .. funcText .. ")" end
 				local argStart = funcReg + 1
 				local argCount = nargs
 				if isNamecall then
@@ -3181,7 +3651,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 
 				local nextOp = ins[idx + 1]
 				if i.c == 4 and nextOp and nextOp.a == funcReg and nextOp.name:match("^FORGPREP") and not isLeader[nextOp.pc] then
-					setPureEmitted(funcReg, callText, {iterator = callText})
+					local prior = heldBefore and heldBefore.joined and heldBefore or nil
+					setPureEmitted(funcReg, callText, {iterator = callText, prior = prior})
 					setPureEmitted(funcReg + 1, "nil")
 					setPureEmitted(funcReg + 2, "nil")
 				elseif i.c == 0 then
@@ -3190,7 +3661,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				elseif i.c == 1 then
 					w:put(callText)
 				elseif i.c == 2 and fieldValue and reg[ins[idx + 1].b] and reg[ins[idx + 1].b].tablelit then
-					setPureEmitted(funcReg, callText, {inlineField = true})
+					setPureEmitted(funcReg, callText, {inlineField = true, under = heldBefore and heldBefore.joined and heldBefore or reg[funcReg] and reg[funcReg].under or nil})
 				elseif i.c == 2 then
 					set(w, funcReg, callText, false, pc)
 					if not reg[funcReg].pure then flush(w, funcReg, pc) end
@@ -3212,6 +3683,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 					multretFrom = i.a
 				elseif i.b == 1 then
 
+				elseif i.b == 4 and ins[pcToIdx[pc] + 1] and ins[pcToIdx[pc] + 1].name:match("^FORGPREP") and ins[pcToIdx[pc] + 1].a == i.a then
+					local prior = declared[i.a] and reg[i.a] and reg[i.a].joined and reg[i.a] or nil
+					setPureEmitted(i.a, "...", {iterator = "...", prior = prior})
 				else
 					local names = {}
 					for r = i.a, i.a + i.b - 2 do
@@ -3237,7 +3711,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 					end
 					w:put("return " .. table.concat(args, ", "))
 				elseif i.b == 1 then
-					if idx ~= n then w:put("return") end
+					if idx ~= n or w.indent > (w.floor or 0) then w:put("return") end
 				else
 					local args = {}
 					for r = i.a, i.a + i.b - 2 do
@@ -3288,6 +3762,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				if i.c == 0 then
 					local tailSrc = multretFrom or srcStart
 					local values = {}
+					local hot = reg[tailSrc] and hasCall(reg[tailSrc].text)
+					for src = srcStart, tailSrc - 1 do
+						if hotValue(src) then hot = true end
+					end
+					if hot and pending and pending.tablelit then
+						evalSeq += 1
+						pending.ordered, pending.seq = true, evalSeq
+					end
 					for src = srcStart, tailSrc do
 						if pending and fieldUnstable(src) then pending.unstable = true end
 					end
@@ -3312,6 +3794,14 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				else
 					local count = i.c - 1
 					if pending and pending.tablelit and not pending.emitted then
+						local hot = false
+						for k = 0, count - 1 do
+							if hotValue(srcStart + k) then hot = true end
+						end
+						if hot then
+							evalSeq += 1
+							pending.ordered, pending.seq = true, evalSeq
+						end
 						for k = 0, count - 1 do
 							local src = srcStart + k
 							if fieldUnstable(src) then pending.unstable = true end
@@ -3474,6 +3964,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 
 			idx += 1
 		end
+		if next(heldUnder) then releaseUnder(toIdx) end
 	end
 
 	local function findIdx(pc)
@@ -3641,7 +4132,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				or op.name == "MOVE" or op.name == "GETIMPORT" or op.name == "GETUPVAL"
 				or op.name == "GETGLOBAL" or op.name == "LOADN" or op.name == "LOADK"
 				or op.name == "LOADKX" or op.name == "LOADNIL" or (op.name == "LOADB" and op.c == 0)
-				or op.name == "LENGTH" or op.name == "NAMECALL" or op.name == "NOT" or bcread.FASTCALLC[op.name]
+				or op.name == "NOP" or op.name == "LENGTH" or op.name == "NAMECALL" or op.name == "NOT" or bcread.FASTCALLC[op.name]
 				or ARITH[op.name] or op.name == "MINUS" or op.name == "CONCAT"
 				or op.name == "AND" or op.name == "OR" or op.name == "ANDK" or op.name == "ORK"
 				or ((op.name == "CALL" or op.name == "CALLFB") and op.c == 2 and op.b >= 0)
@@ -3898,7 +4389,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				methods[slot] = true
 				node = function()
 					local obj = base()
-					if obj:match('^"') then obj = "(" .. obj .. ")" end
+					obj = indexBase(obj)
 					return obj .. ":" .. key
 				end
 			elseif name == "NOT" or name == "LENGTH" or name == "MINUS" then
@@ -4638,7 +5129,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				local base = grab(op.b)
 				node = mk({method = true, fn = function()
 					local obj = base.fn()
-					if obj:match('^"') then obj = "(" .. obj .. ")" end
+					obj = indexBase(obj)
 					return obj .. ":" .. key
 				end})
 				q[slot + 1] = nil
@@ -4784,7 +5275,10 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				return l .. " " .. opText .. " " .. side(c.rhs.fn())
 			end}
 		end
+		local buildSteps, textSteps = 0, 0
 		build = function(nd)
+			buildSteps += 1
+			if buildSteps > 3000 then error("size") end
 			if nd.kind ~= "if" then
 				return {op = "leaf", fn = nd.fn, src = nd, const = nd.const, truthy = nd.truthy, bool = nd.bool}
 			end
@@ -4895,6 +5389,8 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			return {op = "if", c = condLeaf(c, false), a = bA, b = bB, src = nd}
 		end
 		textOf = function(e, ctx)
+			textSteps += 1
+			if textSteps > 3000 then error("size") end
 			if e.op == "leaf" then
 				local t = unwrapParens(e.fn())
 				if t:match("^if ") or (ctx == "and" and topLevelHas(t, "or")) or ((ctx == "and" or ctx == "or" or ctx == "if") and t:match("^not ") and false) then
@@ -4920,6 +5416,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		local function render()
 			uses, caches = {}, {}
+			buildSteps, textSteps = 0, 0
 			return textOf(build(tree), "top")
 		end
 		local readFirst = {}
@@ -4973,6 +5470,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				prepare(tw)
 				tw.lines = {}
 				uses, caches = {}, {}
+				textSteps = 0
 				return textOf(top.l, "top")
 			end)
 			if not lText then return nil end
@@ -4984,6 +5482,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			return {kind = "shortcircuitstmt", consume = J - fromIdx, render = function(w)
 				prepare(w)
 				uses, caches = {}, {}
+				textSteps = 0
 				local left = textOf(top.l, "top")
 				local name
 				if destIsVar and reg[dest] and reg[dest].emitted then
@@ -5022,7 +5521,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 						local placeholder = mk({fn = function() error("cut") end})
 						local ok2, t2 = pcall(walk, fromIdx, {}, {stop = J, dest = dest, memo = {}, cut = S, cutNode = placeholder})
 						if ok2 and t2 and t2.kind == "if" then
-							local top = build(t2)
+							buildSteps, textSteps = 0, 0
+							local built, top = pcall(build, t2)
+							if not built then top = {op = "none"} end
 							if (top.op == "and" or top.op == "or") and top.r.op == "leaf" and top.r.src == placeholder then
 								local res = stmtForm(top, S)
 								if res then return res end
@@ -5052,7 +5553,9 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		if multi then
 			if structural or preset then return nil end
-			local top = build(tree)
+			buildSteps, textSteps = 0, 0
+			local built, top = pcall(build, tree)
+			if not built then return nil end
 			if not (top.op == "and" or top.op == "or") or top.r.op ~= "leaf" or not top.r.src or not top.r.src.entry then return cutFallback() end
 			return stmtForm(top, top.r.src.entry) or cutFallback()
 		end
@@ -5168,6 +5671,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		return {kind = "sharedthen", consume = END - fromIdx, render = function(w)
 			flushAll(w, i.pc, i)
+			local headText = renderCond(i, false)
 			local joins = returns and {} or declareJoins(w, fromIdx + 1, END - 1, END, i.pc)
 			local restore = snapshot()
 			local function prep()
@@ -5187,7 +5691,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				w.indent -= 1
 			end
 			local thenEnd = thenLast.name == "JUMP" and X - 2 or X - 1
-			w:put("if " .. renderCond(i, false) .. " then")
+			w:put("if " .. headText .. " then")
 			arm(T1, thenEnd)
 			if returns then
 				w:put("end")
@@ -5443,6 +5947,26 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 					return found
 				end
 				local joined = {}
+				local early
+				for r = 0, proto.maxstacksize - 1 do
+					if branchWrites[r] and liveFrom(afterIdx, r) and reg[r]
+						and not liveFrom(thenStart, r) and not liveFrom(elseStartIdx, r) then
+						for j = fromIdx, thenStart - 1 do
+							if readsRegister(ins[j], r) then early = true break end
+							if writes(ins[j], r) then break end
+						end
+					end
+				end
+				if early then
+					for r = 0, proto.maxstacksize - 1 do
+						if reg[r] and not reg[r].emitted and readsRegister(i, r) and (liveFrom(thenStart, r) or liveFrom(elseStartIdx, r)) then flush(w, r, i.pc) end
+					end
+					if hasElse and thenEnd < thenStart then
+						early = chain and chain(true) or renderCond(i, false)
+					else
+						early = fallthrough()
+					end
+				end
 				for r = 0, proto.maxstacksize - 1 do
 					if branchWrites[r] and liveFrom(afterIdx, r) then
 						joined[r] = true
@@ -5479,11 +6003,16 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 
 				local emptyThen = hasElse and thenEnd < thenStart
 				local condition
-				if emptyThen then
+				local named = {}
+				for r in pairs(joined) do named[r] = {reg[r], declaredLv[r]} end
+				if early then
+					condition = early
+				elseif emptyThen then
 					condition = chain and chain(true) or renderCond(i, false)
 				else
 					condition = fallthrough()
 				end
+				for r, held in pairs(named) do reg[r], declared[r], declaredLv[r] = held[1], true, held[2] end
 				local restore = snapshot()
 				local function prepareArm()
 					for r in pairs(joined) do
@@ -5535,7 +6064,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 					if single then
 						w:put("else" .. lines[1]:sub(#inner + 1))
 						for k = 2, #lines - 1 do
-							w:raw(lines[k] == "" and "" or lines[k]:sub(2))
+							w:raw(lines[k] == "" and "" or (lines[k]:sub(2):gsub("\n\t", "\n")))
 						end
 					else
 						w:put("else")
@@ -5635,6 +6164,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 			consume = (breakAt or exitIdx) - fromIdx,
 			render = function(w)
 				local iterator = reg[a] and reg[a].iterator
+				local prior = reg[a] and reg[a].prior
 				local genText, stateText, ctrlText = get(a, i.pc), get(a + 1, i.pc), get(a + 2, i.pc)
 				flushAll(w, i.pc)
 				local restore = snapshot()
@@ -5672,6 +6202,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 				pendingBreakRaws = breakRaws
 				emitLoopBody(w, bodyStart, bodyEnd, exitIdx, loopIdx, breakAt)
 				restore()
+				if prior then reg[a], declared[a] = {text = prior.text, pure = true, emitted = true, joined = true, captured = prior.captured}, true end
 				w.indent -= 1
 				w:put("end")
 				if flagName then emitFlagTail(w, flagName, exitIdx, breakAt - 1, joins) end
@@ -6142,6 +6673,29 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	local w = newWriter()
 	w_current = w
 
+	local function trimReturn(target)
+		local lines = target.lines
+		local k = #lines
+		local depth = target.floor or 0
+		while k > 0 do
+			local level = #lines[k]:match("^\t*")
+			if lines[k] == ("\t"):rep(level) .. "end" and level >= depth then
+				local opener
+				for j = k - 1, 1, -1 do
+					if lines[j] ~= "" and #lines[j]:match("^\t*") == level then opener = lines[j] break end
+				end
+				if not opener or not (opener:match("^\t*if .* then$") or opener:match("^\t*else$") or opener:match("^\t*elseif .* then$")) then return end
+				k -= 1
+			elseif lines[k]:match("^\t*return$") and k < #lines then
+				table.remove(lines, k)
+				if lines[k - 1] == "" then table.remove(lines, k - 1) end
+				return
+			else
+				return
+			end
+		end
+	end
+
 	local function findParamLv(r)
 		local best, bestStart = nil, math.huge
 		for _, lv in ipairs(proto.locvars) do
@@ -6386,6 +6940,7 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		end
 		if n > 0 then
 			emitRegion(w, 1, n)
+			trimReturn(w)
 		end
 		return w:text()
 	end
@@ -6396,8 +6951,10 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 		w:put(("local function Function%d(%s)"):format(protoIndex, table.concat(params, ", ")))
 	end
 	w.indent += 1
+	w.floor = w.indent
 	if n > 0 then
 		emitRegion(w, 1, n)
+		trimReturn(w)
 	end
 	w.indent -= 1
 	w:put("end")
@@ -6405,7 +6962,89 @@ decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNa
 	return w:text()
 end
 
+decompileProto = function(proto, protoIndex, allProtos, rootIndex, anon, upvalNames, nameCounters, moduleName, issues, upvalStable, context)
+	local base = #issues
+	local function run()
+		for k = #issues, base + 1, -1 do issues[k] = nil end
+		local text = decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon, upvalNames, nameCounters, moduleName, issues, upvalStable, context)
+		local found = {}
+		for k = base + 1, #issues do found[#found + 1] = issues[k] end
+		return text, found
+	end
+	tailMarked[proto] = nil
+	local text, found = run()
+	if tailSettled[proto] or not tailMarked[proto] or #found == 0 then return text end
+	tailSettled[proto] = true
+	local plan = {}
+	tailPlan[proto] = plan
+	local tries = 0
+	local budget = math.clamp(math.floor(60000 / #proto.code), 60, 400)
+	local stopAt = os.clock() + 20
+	while #found > 0 and tries < budget and os.clock() < stopAt do
+		local bestPc, bestText, bestFound
+		local near, far = {}, {}
+		local marked = type(tailMarked[proto]) == "table" and tailMarked[proto] or {}
+		for _, candidate in ipairs(tailCandidates[proto] or {}) do
+			local hit = false
+			for _, pc in ipairs(candidate.from) do hit = hit or marked[pc] end
+			table.insert(hit and near or far, candidate)
+		end
+		for _, candidate in ipairs(far) do near[#near + 1] = candidate end
+		for _, candidate in ipairs(near) do
+			if tries >= budget or os.clock() >= stopAt then break end
+			tries += 1
+			plan[#plan + 1] = candidate
+			local ok, newText, newFound = pcall(run)
+			plan[#plan] = nil
+			if ok and #newFound < #(bestFound or found) then
+				bestPc, bestText, bestFound = candidate, newText, newFound
+				if #newFound == 0 or #proto.code > 600 then break end
+			end
+		end
+		if not bestPc then
+			local pair
+			for i = 1, math.min(#near, 14) do
+				if pair or tries >= budget * 3 or os.clock() >= stopAt then break end
+				plan[#plan + 1] = near[i]
+				tailMarked[proto] = nil
+				local ok, _, firstFound = pcall(run)
+				if ok and #firstFound <= #found + 1 then
+					local hits, ranked = tailMarked[proto] or {}, {}
+					for _, candidate in ipairs(tailCandidates[proto] or {}) do
+						for _, pc in ipairs(candidate.from) do
+							if hits[pc] then ranked[#ranked + 1] = candidate break end
+						end
+					end
+					for j = 1, math.min(#ranked, 14) do
+						tries += 1
+						plan[#plan + 1] = ranked[j]
+						local worked, newText, newFound = pcall(run)
+						plan[#plan] = nil
+						if worked and #newFound < #found then
+							pair, bestText, bestFound = {near[i], ranked[j]}, newText, newFound
+							break
+						end
+					end
+				end
+				plan[#plan] = nil
+			end
+			if not pair then break end
+			plan[#plan + 1] = pair[1]
+			bestPc = pair[2]
+		end
+		plan[#plan + 1] = bestPc
+		text, found = bestText, bestFound
+		tailMarked[proto] = nil
+		pcall(run)
+	end
+	for k = #issues, base + 1, -1 do issues[k] = nil end
+	for _, issue in ipairs(found) do issues[#issues + 1] = issue end
+	return text
+end
+
 function M.decompile(root, allProtos, version, moduleName)
+	tailPlan, tailCandidates, tailSettled, tailMarked = {}, {}, {}, {}
+	NameBases, AnonymousNames, RealNames = {}, {}, {}
 	if moduleName then
 		moduleName = moduleName:gsub("[^%w_]+", "_")
 		if moduleName == "" then moduleName = "Module" end
@@ -6434,6 +7073,9 @@ function M.decompile(root, allProtos, version, moduleName)
 		return result .. "\n"
 	end
 	error(tostring(result), 0)
+end
+M.Names = function()
+	return NameBases, AnonymousNames, KNOWN_GLOBALS, RealNames
 end
 return M
 end)()
@@ -6758,6 +7400,1688 @@ local function nameTables(source)
 	return table.concat(lines, "\n")
 end
 
+local Polish
+do
+	local KEYWORDS = {}
+	for word in ("and break do else elseif end false for function if in local nil not or repeat return then true until while continue"):gmatch("%a+") do KEYWORDS[word] = true end
+	local GENERIC = {}
+	for word in ("Result Value Handler Callback Data Flag Lookup List Amount Text Instance Object Record Module Service Class Key Item Values Results Name Options Props Children Payload Node Methods Up Success Index Enabled Frame Property Config Element FirstAncestor FirstInstance Clone Goal Request Map Entry Sum Difference Product Minimum Maximum Ratio Remainder Rounded FormattedText Substring Match Length Number NumberValue Str Unpacked Packed Track Signal Event Remote Menu New Parent Range Transform ItemEntry Items K"):gmatch("%a+") do GENERIC[word] = 1 end
+	for word in ("Result Value Handler Callback Data Flag Lookup Object Record Module Service Up K FirstAncestor FirstInstance Values Results Item Entry Str Unpacked Items New Class"):gmatch("%a+") do GENERIC[word] = 2 end
+	local PLAYER_FIELDS = {UserId = true, Character = true, CharacterAdded = true, DisplayName = true, PlayerGui = true, Team = true, AccountAge = true}
+
+	local function lex(source)
+		local tokens, position, length = {}, 1, #source
+		while true do
+			local from = source:find("%S", position)
+			if not from then break end
+			local c = source:sub(from, from)
+			local to, kind
+			if c == "-" and source:sub(from + 1, from + 1) == "-" then
+				local level = source:match("^%-%-%[(=*)%[", from)
+				if level then
+					local _, close = source:find("]" .. level .. "]", from, true)
+					position = (close or length) + 1
+				else
+					position = (source:find("\n", from, true) or length) + 1
+				end
+				continue
+			end
+			if c:match("[%a_]") then
+				_, to = source:find("^[%w_]+", from)
+				kind = KEYWORDS[source:sub(from, to)] and "keyword" or "name"
+			elseif c:match("%d") or (c == "." and source:match("^%.%d", from)) then
+				_, to = source:find("^0[xXbB][%x_]+", from)
+				if not to then
+					_, to = source:find("^[%d_]*%.?[%d_]*", from)
+					local _, exponent = source:find("^[eE][%+%-]?%d+", to + 1)
+					to = exponent or to
+				end
+				kind = "number"
+			elseif c == '"' or c == "'" or c == "`" then
+				to = from + 1
+				while source:sub(to, to) ~= c do
+					if to > length then error("string") end
+					if source:sub(to, to) == "\\" then to += 1 end
+					to += 1
+				end
+				if c == "`" then error("interpolation") end
+				kind = "string"
+			elseif c == "[" and source:match("^%[=*%[", from) then
+				local level = source:match("^%[(=*)%[", from)
+				_, to = source:find("]" .. level .. "]", from, true)
+				kind = "string"
+			else
+				local three, two = source:sub(from, from + 2), source:sub(from, from + 1)
+				if three == "..." or three == "//=" or three == "..=" then
+					to = from + 2
+				elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".." or two == "//" or two == "::" or two == "->"
+					or two == "+=" or two == "-=" or two == "*=" or two == "/=" or two == "%=" or two == "^=" then
+					to = from + 1
+				else
+					to = from
+				end
+				kind = "op"
+			end
+			tokens[#tokens + 1] = {kind = kind, text = source:sub(from, to), from = from, to = to}
+			position = to + 1
+		end
+		return tokens
+	end
+
+	local function parse(tokens)
+		local at = 1
+		local bindings, free = {}, {}
+		local scope, owner = nil, nil
+		local expression, block, body
+		local function text() local t = tokens[at] return t and t.kind ~= "string" and t.text or nil end
+		local function expect(word)
+			if text() ~= word then error("expected " .. word .. " got " .. tostring(text())) end
+			at += 1
+		end
+		local function accept(word)
+			if text() == word then at += 1 return true end
+			return false
+		end
+		local function name()
+			local t = tokens[at]
+			if not t or t.kind ~= "name" then error("name") end
+			at += 1
+			return at - 1
+		end
+		local function declare(token, kind, init)
+			local binding = {name = tokens[token].text, token = token, kind = kind, refs = {}, writes = 0, writeValues = {}, init = init, owner = owner, scope = scope}
+			bindings[#bindings + 1] = binding
+			scope.names[binding.name] = binding
+			tokens[token].binding = binding
+			return binding
+		end
+		local function push() scope = {names = {}, parent = scope} end
+		local function pop() scope = scope.parent end
+		local function resolve(word)
+			local s = scope
+			while s do
+				if s.names[word] then return s.names[word] end
+				s = s.parent
+			end
+		end
+		local function skipType()
+			local function balanced(open, close)
+				local depth = 0
+				repeat
+					if text() == open then depth += 1 elseif text() == close then depth -= 1 end
+					if not tokens[at] then error("type") end
+					at += 1
+				until depth == 0
+			end
+			while true do
+				if text() == "{" then balanced("{", "}")
+				elseif text() == "(" then
+					balanced("(", ")")
+					if accept("->") then skipType() end
+				elseif text() == "..." then at += 1 skipType()
+				else
+					at += 1
+					while accept(".") do at += 1 end
+					if text() == "<" then balanced("<", ">") end
+				end
+				while accept("?") do end
+				if not (accept("|") or accept("&")) then break end
+			end
+		end
+		local function arguments()
+			local list = {}
+			if tokens[at].kind == "string" then
+				list[1] = {k = "string", s = at, e = at, value = tokens[at].text}
+				at += 1
+				return list
+			end
+			if text() == "{" then list[1] = expression() return list end
+			expect("(")
+			if not accept(")") then
+				repeat list[#list + 1] = expression() until not accept(",")
+				expect(")")
+			end
+			return list
+		end
+		local function tableLiteral()
+			local node = {k = "table", s = at, fields = {}}
+			expect("{")
+			while text() ~= "}" do
+				local field = {}
+				if accept("[") then
+					field.index = expression()
+					expect("]")
+					expect("=")
+				elseif tokens[at].kind == "name" and tokens[at + 1].text == "=" and tokens[at + 1].kind == "op" then
+					field.key = tokens[at].text
+					at += 2
+				end
+				field.value = expression()
+				if field.key then field.value.fieldName = field.key end
+				node.fields[#node.fields + 1] = field
+				if not (accept(",") or accept(";")) then break end
+			end
+			expect("}")
+			node.e = at - 1
+			return node
+		end
+		local function primary()
+			local t = tokens[at]
+			if not t then error("eof") end
+			local node
+			if t.kind == "string" or t.kind == "number" then
+				at += 1
+				return {k = t.kind, s = at - 1, e = at - 1, value = t.text}
+			elseif t.text == "nil" or t.text == "true" or t.text == "false" or t.text == "..." then
+				at += 1
+				return {k = "constant", s = at - 1, e = at - 1, value = t.text}
+			elseif t.text == "{" then
+				return tableLiteral()
+			elseif t.text == "function" then
+				local s = at
+				at += 1
+				node = body(s)
+				node.k = "function"
+				return node
+			elseif t.text == "if" then
+				local s = at
+				at += 1
+				local values = {}
+				local tests = {expression()}
+				expect("then")
+				values[1] = expression()
+				while accept("elseif") do
+					tests[#tests + 1] = expression()
+					expect("then")
+					values[#values + 1] = expression()
+				end
+				expect("else")
+				values[#values + 1] = expression()
+				return {k = "ifelse", s = s, e = at - 1, values = values, tests = tests}
+			elseif t.text == "(" then
+				local s = at
+				at += 1
+				local inner = expression()
+				expect(")")
+				node = {k = "paren", s = s, e = at - 1, inner = inner}
+			else
+				local token = name()
+				local binding = resolve(t.text)
+				node = {k = "name", s = token, e = token, binding = binding, value = t.text}
+				if binding then
+					binding.refs[#binding.refs + 1] = {token = token, node = node, owner = owner}
+					t.binding = binding
+				else
+					free[t.text] = true
+				end
+			end
+			while true do
+				local x = text()
+				local nextToken = tokens[at]
+				if x == "." then
+					at += 1
+					local key = tokens[name()].text
+					local base = node
+					node = {k = "field", s = base.s, e = at - 1, base = base, key = key}
+					base.parent = node
+				elseif x == "[" then
+					at += 1
+					local base = node
+					local key = expression()
+					expect("]")
+					node = {k = "index", s = base.s, e = at - 1, base = base, index = key}
+					base.parent, key.parent = node, node
+				elseif x == ":" then
+					at += 1
+					local key = tokens[name()].text
+					local base = node
+					node = {k = "call", s = base.s, base = base, method = key, args = arguments()}
+					node.e = at - 1
+					tokens.calls[#tokens.calls + 1] = node
+					if owner then owner.calls = owner.calls or {} table.insert(owner.calls, node) end
+					base.parent = node
+					for i, arg in ipairs(node.args) do arg.parent, arg.position = node, i end
+				elseif x == "(" or x == "{" or (nextToken and nextToken.kind == "string") then
+					if x == "(" and tokens[at - 1].line ~= nextToken.line then break end
+					local base = node
+					node = {k = "call", s = base.s, base = base, args = arguments()}
+					node.e = at - 1
+					tokens.calls[#tokens.calls + 1] = node
+					if owner then owner.calls = owner.calls or {} table.insert(owner.calls, node) end
+					base.parent, base.called = node, true
+					for i, arg in ipairs(node.args) do arg.parent, arg.position = node, i end
+				else
+					break
+				end
+			end
+			return node
+		end
+		local PRIORITY = {["or"] = 1, ["and"] = 2, ["<"] = 3, [">"] = 3, ["<="] = 3, [">="] = 3, ["~="] = 3, ["=="] = 3, [".."] = 5, ["+"] = 6, ["-"] = 6,
+			["*"] = 7, ["/"] = 7, ["//"] = 7, ["%"] = 7, ["^"] = 10}
+		local function binary(limit)
+			local s = at
+			local left
+			local x = text()
+			if x == "not" or x == "-" or x == "#" then
+				at += 1
+				local operand = binary(8)
+				left = {k = "unary", op = x, s = s, inner = operand}
+				operand.parent = left
+				left.e = at - 1
+			else
+				left = primary()
+				while accept("::") do
+					skipType()
+					left = {k = "paren", s = s, e = at - 1, inner = left}
+				end
+			end
+			while true do
+				local op = text()
+				local power = op and PRIORITY[op]
+				if not power or power <= limit then break end
+				at += 1
+				local right = binary((op == ".." or op == "^") and power - 1 or power)
+				left = {k = "binary", op = op, s = s, e = at - 1, left = left, right = right}
+				left.left.parent, right.parent = left, left
+			end
+			return left
+		end
+		expression = function() return binary(0) end
+		body = function(s)
+			local node = {s = s, params = {}, returns = {}, parentOwner = owner}
+			tokens.functions[#tokens.functions + 1] = node
+			if text() == "<" then error("generic") end
+			local previous = owner
+			owner = node
+			push()
+			expect("(")
+			while text() ~= ")" do
+				if not accept("...") then
+					node.params[#node.params + 1] = declare(name(), "param")
+					node.params[#node.params].position = #node.params
+					node.params[#node.params].fn = node
+				end
+				if accept(":") then
+					node.params[#node.params].typeAt = at
+					skipType()
+				end
+				if not accept(",") then break end
+			end
+			expect(")")
+			if accept(":") then skipType() end
+			node.body = block()
+			if node.body[1] then node.body[1].opensBody = true end
+			expect("end")
+			pop()
+			owner = previous
+			node.e = at - 1
+			return node
+		end
+		local function statement()
+			local s = at
+			local x = text()
+			local node = {s = s, owner = owner}
+			if x == "local" then
+				at += 1
+				if accept("function") then
+					node.k = "localfunction"
+					local token = name()
+					node.binding = declare(token, "function")
+					node.fn = body(s)
+					node.fn.binding = node.binding
+					node.binding.fn = node.fn
+					node.binding.statement = node
+				else
+					node.k = "local"
+					local names = {}
+					repeat
+						names[#names + 1] = name()
+						if accept(":") then node.typed = true skipType() end
+					until not accept(",")
+					node.values = {}
+					if accept("=") then
+						repeat node.values[#node.values + 1] = expression() until not accept(",")
+					end
+					node.bindings = {}
+					for i, token in ipairs(names) do
+						local value = node.values[i]
+						local binding = declare(token, "local", value)
+						binding.statement = node
+						binding.slot = i
+						if not value and #node.values > 0 then binding.multi = node.values[#node.values] binding.multiSlot = i - #node.values + 1 end
+						if value and i == #node.values and #names > i then binding.multi = value binding.multiSlot = 1 end
+						node.bindings[i] = binding
+						if value then value.assignedTo = binding end
+					end
+				end
+			elseif x == "if" then
+				node.k = "if"
+				at += 1
+				expression()
+				expect("then")
+				push() block() pop()
+				while true do
+					if accept("elseif") then
+						expression()
+						expect("then")
+						push() block() pop()
+					elseif accept("else") then
+						push() block() pop()
+						expect("end")
+						break
+					else
+						expect("end")
+						break
+					end
+				end
+			elseif x == "while" then
+				node.k = "while"
+				at += 1
+				expression()
+				expect("do")
+				push() block() pop()
+				expect("end")
+			elseif x == "do" then
+				node.k = "do"
+				at += 1
+				push() block() pop()
+				expect("end")
+			elseif x == "repeat" then
+				node.k = "repeat"
+				at += 1
+				push()
+				block()
+				expect("until")
+				expression()
+				pop()
+			elseif x == "for" then
+				node.k = "for"
+				at += 1
+				local names = {}
+				repeat
+					names[#names + 1] = name()
+					if accept(":") then skipType() end
+				until not accept(",")
+				local generic = not accept("=")
+				if generic then expect("in") end
+				local values = {}
+				repeat values[#values + 1] = expression() until not accept(",")
+				expect("do")
+				push()
+				for i, token in ipairs(names) do
+					local binding = declare(token, "for")
+					binding.position = i
+					binding.iterated = generic and values[1] or nil
+				end
+				block()
+				pop()
+				expect("end")
+			elseif x == "return" then
+				node.k = "return"
+				at += 1
+				local stop = text()
+				local first = owner and #owner.returns + 1
+				if at <= #tokens and stop ~= "end" and stop ~= "else" and stop ~= "elseif" and stop ~= "until" and stop ~= ";" then
+					repeat
+						local value = expression()
+						if owner then owner.returns[#owner.returns + 1] = value end
+						value.returned = true
+					until not accept(",")
+					if owner then
+						local list = {}
+						for i = first, #owner.returns do list[#list + 1] = owner.returns[i] end
+						owner.returnLists = owner.returnLists or {}
+						table.insert(owner.returnLists, list)
+					end
+				end
+			elseif x == "break" then
+				node.k = "break"
+				at += 1
+			elseif x == "function" then
+				node.k = "globalfunction"
+				at += 1
+				local token = name()
+				local target = resolve(tokens[token].text)
+				if target then error("function statement") end
+				free[tokens[token].text] = true
+				node.fn = body(s)
+				node.fn.globalName = tokens[token].text
+			elseif x == "continue" and tokens[at + 1] and tokens[at + 1].text ~= "=" then
+				node.k = "break"
+				at += 1
+			else
+				local targets = {primary()}
+				if targets[1].k == "call" and text() ~= "=" then
+					node.k = "call"
+				else
+					node.k = "assign"
+					while accept(",") do targets[#targets + 1] = primary() end
+					local op = text()
+					if not op or not op:match("=$") then error("assign") end
+					at += 1
+					local values = {}
+					repeat values[#values + 1] = expression() until not accept(",")
+					for i, target in ipairs(targets) do
+						local value = values[i]
+						if i == 1 then node.target = target end
+						if target.k == "name" and target.binding then
+							target.binding.writes += 1
+							target.binding.compound = target.binding.compound or op ~= "="
+							if value then
+								table.insert(target.binding.writeValues, value)
+								value.assignedTo = target.binding
+							end
+							target.written = true
+						elseif value and target.k == "field" then
+							value.storedField = target.key
+							value.storedBase = target.base
+						elseif value and target.k == "index" then
+							value.storedIn = target.base
+							value.storedKey = target.index
+						end
+					end
+				end
+			end
+			node.e = at - 1
+			accept(";")
+			return node
+		end
+		block = function()
+			local list = {}
+			while at <= #tokens do
+				local x = text()
+				if x == "end" or x == "else" or x == "elseif" or x == "until" then break end
+				list[#list + 1] = statement()
+				if list[#list].k == "return" then break end
+			end
+			list.list = true
+			tokens.blocks[#tokens.blocks + 1] = list
+			return list
+		end
+		tokens.blocks, tokens.calls, tokens.functions = {}, {}, {}
+		push()
+		block()
+		if at <= #tokens then error("trailing") end
+		return bindings, free
+	end
+
+	local function pascal(value)
+		if type(value) ~= "string" then return nil end
+		value = value:gsub("^_+", ""):gsub("[^%w_].*$", "")
+		if value:match("^[%u%d_]+$") and #value > 3 then value = value:lower() end
+		value = value:gsub("_+(%w)", string.upper):gsub("_+$", "")
+		if not value:match("^%a") or #value < 2 then return nil end
+		return value:sub(1, 1):upper() .. value:sub(2)
+	end
+	local function singular(value)
+		if value:match("ies$") and #value > 4 then return value:sub(1, -4) .. "y" end
+		if value:match("sses$") or value:match("xes$") or value:match("ches$") or value:match("shes$") then return value:sub(1, -3) end
+		if value:match("[^su]s$") and #value > 3 and not value:match("is$") then return value:sub(1, -2) end
+		local item = value:match("^(%u.*%l)List$") or value:match("^(%u.*%l)Array$")
+		return item
+	end
+	local function plural(value)
+		if value:match("[^aeiou]y$") then return value:sub(1, -2) .. "ies" end
+		if value:match("s$") or value:match("x$") or value:match("ch$") or value:match("sh$") then return value .. "es" end
+		return value .. "s"
+	end
+
+	Polish = function(source, bases, anonymous, reserved, real)
+		local tokens = lex(source)
+		do
+			local line, position = 1, 1
+			for _, token in ipairs(tokens) do
+				for _ in source:sub(position, token.from - 1):gmatch("\n") do line += 1 end
+				token.line = line
+				for _ in token.text:gmatch("\n") do line += 1 end
+				position = token.to + 1
+			end
+		end
+		local bindings, free = parse(tokens)
+		local removed, inlined = {}, {}
+
+		local function strip(node)
+			while node and node.k == "paren" do node = node.inner end
+			return node
+		end
+		local function follow(binding)
+			local seen = 0
+			while binding.alias and seen < 50 do binding = binding.alias seen += 1 end
+			return binding
+		end
+		for _, binding in ipairs(bindings) do
+			local statement = binding.statement
+			local value = binding.kind == "local" and binding.init and strip(binding.init)
+			if value and value.k == "name" and value.binding and not real[binding.name] and #statement.bindings == 1 and #statement.values == 1 and binding.writes == 0
+				and value.binding.writes == 0 and not (value.binding.kind == "local" and not value.binding.init and not value.binding.multi) then
+				binding.alias = value.binding
+				removed[statement.s] = statement
+				for i, ref in ipairs(value.binding.refs) do
+					if ref.node == value then table.remove(value.binding.refs, i) break end
+				end
+			end
+		end
+		for _, binding in ipairs(bindings) do
+			if binding.alias then
+				local target = follow(binding)
+				for _, ref in ipairs(binding.refs) do
+					ref.node.binding = target
+					tokens[ref.token].binding = target
+					target.refs[#target.refs + 1] = ref
+				end
+				binding.refs = {}
+			end
+		end
+
+		local function baseOf(binding)
+			return bases[binding.name] or binding.name
+		end
+		for _, list in ipairs(tokens.blocks) do
+			local following
+			for i = #list, 1, -1 do
+				local statement = list[i]
+				if removed[statement.s] then continue end
+				local binding = statement.k == "localfunction" and statement.binding
+				local ref = binding and #binding.refs == 1 and binding.writes == 0 and binding.refs[1]
+				if ref and anonymous[binding.name] and following and ref.token >= following.s and ref.token <= following.e and ref.owner == statement.owner
+					and (following.k == "local" or following.k == "return" or following.k == "assign" or following.k == "call")
+					and not ref.node.called and not ref.node.parent or (ref and anonymous[binding.name] and following and ref.token >= following.s and ref.token <= following.e
+					and ref.owner == statement.owner and ref.node.parent and ref.node.parent.k == "call" and ref.node.position
+					and (following.k == "local" or following.k == "return" or following.k == "assign" or following.k == "call")) then
+					local raw = source:sub(tokens[statement.s].from, tokens[statement.e].to)
+					if not raw:find("[[", 1, true) and not raw:find("[=", 1, true) then
+						removed[statement.s] = statement
+						inlined[ref.token] = statement
+						binding.inlined = ref
+						statement.fn.usedAt = ref.node
+						continue
+					end
+				end
+				following = statement
+			end
+		end
+
+		local nameOf
+		local function lastWord(node)
+			node = strip(node)
+			if not node then return nil end
+			if node.k == "name" then
+				if node.binding then return nameOf(node.binding) end
+				return pascal(node.value)
+			elseif node.k == "field" then
+				return pascal(node.key)
+			elseif node.k == "call" then
+				return node.method and pascal(node.method) or lastWord(node.base)
+			end
+		end
+		local function weak(value)
+			if not value then return 3 end
+			value = value:gsub("%d+$", "")
+			if GENERIC[value] then return GENERIC[value] == 2 and 3 or 2 end
+			if value:match("Result$") or #value < 2 then return 2 end
+			return 0
+		end
+		local GETTERS = {Get = true, Find = true, Create = true, Make = true, Build = true, Load = true, Fetch = true, Read = true, Calculate = true, Calc = true,
+			Compute = true, Parse = true, Resolve = true, Use = true, To = true, Generate = true, Select = true, Pick = true, Lookup = true, Try = true, Wait = true,
+			Retrieve = true, Obtain = true, Query = true, Extract = true, Collect = true, Gather = true, Acquire = true, Define = true, Convert = true, Format = true, Merge = true, Clone = true, Copy = true, Decode = true}
+		local VERBS = {Slice = "Sliced", Join = "Joined", Mount = "Mounted", Encode = "Encoded", Verify = "Verified", Map = "Mapped", Filter = "Filtered", Reduce = "Reduced", Sort = "Sorted",
+			Write = "Written", Run = "Ran", Apply = "Applied", Update = "Updated", Replace = "Replaced", Check = "Checked", Validate = "Validated", Normalize = "Normalized", Render = "Rendered",
+			Process = "Processed", Combine = "Combined", Append = "Appended", Remove = "Removed", Add = "Added", Set = "Updated", Split = "Split", Trim = "Trimmed", Wrap = "Wrapped", Connect = "Connection",
+			Subscribe = "Subscription", Invoke = "Response", Request = "Response", Send = "Sent", Clean = "Cleaned", Dispatch = "Dispatched", Transform = "Transformed", Serialize = "Serialized",
+			Deserialize = "Deserialized", Flatten = "Flattened", Reverse = "Reversed", Round = "Rounded", Clamp = "Clamped", Scale = "Scaled", Expect = "Expectation", Type = "TypeName", Typeof = "TypeName",
+			Start = "Started", Register = "Registered", Spawn = "Spawned", Call = "Called", Execute = "Executed", Evaluate = "Evaluated", Reconcile = "Reconciled", Push = "Pushed", Pop = "Popped",
+			Await = "Awaited", Then = "Chained", Catch = "Caught", Move = "Moved", Insert = "Inserted", Delete = "Deleted", Bind = "Binding", Compare = "Comparison", Concat = "Combined", Mock = "Mocked",
+			Fn = "MockFunction", Handle = "Handled", Prepare = "Prepared", Extend = "Extended", Setup = "Prepared", Save = "Saved", Test = "TestPassed", Match = "Matched", Lerp = "Blended"}
+		local FIXED = {useRef = "Ref", useCallback = "Callback", useMemo = "Memo", useState = "State", useReducer = "State", useContext = "Context", createContext = "Context",
+			getmetatable = "Metatable", setmetatable = "Object", createElement = "Element", forwardRef = "Component", memo = "Component", next = "First", select = "Selected",
+			assert = "Value", Wait = "Value", Once = "Connection", JSONDecode = "Decoded", JSONEncode = "Encoded", IsA = "MatchesClass", GetAttribute = "Attribute", split = "Parts",
+			gsub = "Replaced", lower = "Lowercase", upper = "Uppercase", clone = "Copy", create = "List", find = "Position", concat = "FormattedText", rep = "Padding",
+			byte = "Byte", char = "Character", random = "RandomValue", abs = "Magnitude", sqrt = "Root", floor = "Rounded", rawget = "RawValue", unpack = "Unpacked",
+			Invoke = "Response", InvokeServer = "Response", InvokeClient = "Response", GetAsync = "Stored", RequestAsync = "Response", LoadAnimation = "Track", Create = "Tween",
+			traceback = "Traceback", tick = "Now", band = "Masked", bor = "Combined", bxor = "Mixed", rshift = "Shifted", lshift = "Shifted", FindFirstAncestor = "Ancestor"}
+		local function fromCall(node)
+			local called = node.method or (strip(node.base).k == "field" and strip(node.base).key) or strip(node.base).value
+			local base = strip(node.base)
+			local firstArg = node.args[1] and strip(node.args[1])
+			local literal = firstArg and firstArg.k == "string" and pascal(firstArg.value:sub(2, -2))
+			if base.k == "name" and base.value == "require" and not base.binding then return firstArg and lastWord(firstArg) end
+			if (called == "extend" or called == "FindFirstAncestor" or called == "WaitForChild" or called == "FindFirstChild" or called == "GetService" or called == "FindFirstChildOfClass"
+				or called == "FindFirstChildWhichIsA" or called == "FindFirstAncestorOfClass" or called == "FindFirstAncestorWhichIsA" or called == "GetAttribute" or called == "DefineFastFlag"
+				or called == "defineFastFlag" or called == "GetFastFlag" or called == "GetFastInt") and literal then return literal end
+			if called == "new" or called == "New" then
+				local made = node.method and base or (base.k == "field" and base.base)
+				if made then
+					local class = lastWord(made)
+					return literal and class == "Instance" and literal or class
+				end
+				return nil
+			end
+			if base.k == "name" and base.binding then called = nameOf(base.binding) end
+			if FIXED[called] and not (called == "Create" and not node.method) then return FIXED[called] end
+			if (called == "create" or called == "Create" or called == "create2") and base.k == "field" then
+				local class = lastWord(base.base)
+				return class and class ~= "Table" and class ~= "Coroutine" and class or nil
+			end
+			local words = pascal(called)
+			if not words then return nil end
+			words = words:gsub("%d+$", "")
+			if VERBS[words] then return VERBS[words] end
+			local verb, noun = words:match("^(%u%l+)(%u.*)$")
+			if verb and GETTERS[verb] then
+				noun = noun:gsub("Async$", ""):gsub("^FromKey$", "Value")
+				return noun ~= "" and noun or nil
+			end
+			if verb and VERBS[verb] and #noun <= 24 then
+				return VERBS[verb] .. noun
+			end
+			if words:match("^Is%u") or words:match("^Has%u") or words:match("^Can%u") or words:match("^Should%u") then return words end
+			return nil
+		end
+		local SKIPPED_CALLS = {}
+		for word in ("Print Warn Type Typeof Pairs Ipairs Next Tostring Tonumber Assert Error Insert Remove Unpack Select Pcall Xpcall Format New Connect Wait Rawget Rawset Clear Clone Find FindFirstChild IsA Disconnect Destroy Max Min Floor Abs Clock Sub Match"):gmatch("%a+") do SKIPPED_CALLS[word] = true end
+		local depth = 0
+		local function fromValue(node)
+			node = strip(node)
+			if not node or depth > 6 then return nil end
+			depth += 1
+			local found
+			if node.k == "call" then found = fromCall(node)
+			elseif node.k == "field" then found = pascal(node.key)
+			elseif node.k == "name" then found = node.binding and nameOf(node.binding) or pascal(node.value)
+			elseif node.k == "index" then
+				local base = strip(node.base)
+				local binding = base.k == "name" and base.binding
+				if binding and binding.stored and weak(binding.stored) == 0 then found = binding.stored
+				else
+					local collection = lastWord(base)
+					found = collection and singular(collection)
+				end
+				if not found and node.index and strip(node.index).k == "string" then found = pascal(strip(node.index).value:sub(2, -2)) end
+			elseif node.k == "binary" and (node.op == "or" or node.op == "and") then
+				local right, left = strip(node.right), strip(node.left)
+				if node.op == "and" then found = fromValue(right) else
+					found = fromValue(left)
+					if not found or weak(found) > 0 then found = fromValue(right) or found end
+				end
+			elseif node.k == "ifelse" then
+				for _, value in ipairs(node.values) do
+					local candidate = fromValue(value)
+					if candidate and weak(candidate) == 0 then found = candidate break end
+				end
+			end
+			depth -= 1
+			return found
+		end
+		local function parameterOf(node)
+			local call = node.parent
+			if not call or call.k ~= "call" or not node.position then return nil end
+			local base = strip(call.base)
+			local binding = not call.method and base.k == "name" and base.binding
+			local fn = binding and (binding.fn or (binding.init and strip(binding.init).k == "function" and strip(binding.init)))
+			return fn and fn.params[node.position], call
+		end
+		local ARGUMENTS = {useState = "InitialState", GetPropertyChangedSignal = "PropertyName", GetAttribute = "AttributeName", SetAttribute = "AttributeName", GetAttributeChangedSignal = "AttributeName",
+			FindFirstChild = "ChildName", WaitForChild = "ChildName", IsA = "ClassName", FindFirstChildOfClass = "ClassName", FindFirstChildWhichIsA = "ClassName", JSONDecode = "Json",
+			GetNameFromUserIdAsync = "UserId", GetPlayerByUserId = "UserId", GetUserIdFromNameAsync = "Username", GetPlayerFromCharacter = "Character", GetService = "ServiceName",
+			LoadAnimation = "Animation", require = "ModuleScript", GetFastFlag = "FlagName", GetFastInt = "FlagName", GetTagged = "Tag"}
+		local usage
+		usage = function(binding, shallow)
+			local score, best = 0, nil
+			local function offer(value, weight)
+				if value and weight > score and weak(value) == 0 and #value <= 40 then score, best = weight, value end
+			end
+			local fields = {}
+			for _, ref in ipairs(binding.refs) do
+				local node = ref.node
+				local outer = node
+				if outer.fieldName then offer(pascal(outer.fieldName), 7) end
+				if outer.storedField and outer.storedField ~= "__index" and outer.storedField ~= "current" then offer(pascal(outer.storedField), 7) end
+				if outer.storedIn then
+					local collection = lastWord(outer.storedIn)
+					offer(collection and weak(collection) == 0 and singular(collection), 3)
+				end
+				local parent = node.parent
+				if parent and parent.k == "field" and parent.base == node then fields[parent.key] = true end
+				if parent and parent.k == "call" and parent.base == node then
+					if parent.method then fields[":" .. parent.method] = true else fields["()"] = true end
+				end
+				if parent and parent.k == "call" and node.position then
+					local method = parent.method or (strip(parent.base).k == "field" and strip(parent.base).key) or (strip(parent.base).k == "name" and strip(parent.base).binding and nameOf(strip(parent.base).binding)) or strip(parent.base).value
+					local words = pascal(method)
+					local set = words and #parent.args == 1 and (words:match("^Set(%u.+)$") or words:match("^Add(%u.+)$") or words:match("^Remove(%u.+)$"))
+					offer(set and set:gsub("Async$", ""), 5)
+					if words == "SetAttribute" and node.position == 2 and strip(parent.args[1]).k == "string" then offer(pascal(strip(parent.args[1]).value:sub(2, -2)), 6) end
+					if node.position == 1 then offer(ARGUMENTS[method], 4) end
+					local message = method == "assert" and parent.args[2] and strip(parent.args[2])
+					if message and message.k == "string" and node.position == 1 then
+						offer(pascal(message.value:match("^.expected ([%a_][%w_]*).$") or message.value:match("^.([%a_][%w_]*) must be ") or message.value:match("^.([%a_][%w_]*) is required")), 6)
+					end
+					if not shallow then
+						local parameter = parameterOf(node)
+						if parameter then offer(usage(parameter, true), 4) end
+					end
+				end
+				if parent and parent.k == "index" and parent.index == node then
+					local collection = lastWord(parent.base)
+					local key = collection and (collection:match("^(%u.*%l)Map$") or collection:match("By(%u.*)$"))
+					offer(key, 3)
+				end
+				if parent and parent.k == "binary" and (parent.op == "==" or parent.op == "~=") then
+					local other = strip(parent.left == node and parent.right or parent.left)
+					if other.k == "field" and strip(other.base).k == "field" and strip(strip(other.base).base).value == "Enum" then offer(pascal(strip(other.base).key), 6)
+					elseif other.k == "field" then offer(pascal(other.key), 2) end
+				end
+			end
+			if fields[":Disconnect"] then offer("Connection", 4) end
+			if fields[":Cancel"] and fields[":Play"] then offer("Tween", 4) elseif fields[":AdjustSpeed"] or fields[":AdjustWeight"] then offer("AnimationTrack", 4) end
+			if fields[":andThen"] then offer("Promise", 4) end
+			for key in pairs(fields) do
+				if PLAYER_FIELDS[key] then offer("Player", 2) end
+			end
+			return best, score, fields
+		end
+
+		for _, binding in ipairs(bindings) do
+			for _, ref in ipairs(binding.refs) do
+				local parent = ref.node.parent
+				if parent and parent.k == "index" and parent.base == ref.node then binding.container = true end
+			end
+		end
+		local assigned = {}
+		for _, binding in ipairs(bindings) do
+			for _, ref in ipairs(binding.refs) do
+				if ref.node.storedIn then
+					local base = strip(ref.node.storedIn)
+					if base.k == "name" and base.binding then
+						assigned[base.binding] = assigned[base.binding] or {}
+						table.insert(assigned[base.binding], binding)
+					end
+				end
+			end
+		end
+
+		local working = {}
+		local VAGUE = {}
+		for word in ("Result Value Handler Data Flag Lookup List Amount Text Object Record Module Service Class Key Item Values Results Entry Str Unpacked Unused Info Items K New Up Options Instance Name Element Sum Difference Product Minimum Maximum Ratio Remainder Rounded FormattedText Substring Match Length Number NumberValue Packed Clone Map ItemEntry Menu Goal Request Response Condition Payload Config Property Total Selected First Last Position Node Range Signal Event Remote Found Combined Sorted Updated Checked Called Copy Shifted Masked Count Text Magnitude Root Byte Character Metatable Decoded Encoded Replaced Parts Padding RawValue TypeName Lowercase Uppercase Invoked Input Output State Records Entries Lists Datas Infos Objects Texts Amounts Keys Ran Applied"):gmatch("%a+") do VAGUE[word] = true end
+		local KEPT = {Index = true, Key = true}
+		local ORDINALS = {"First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth"}
+		local function vague(value)
+			if not value then return true end
+			value = value:gsub("%d+$", "")
+			return VAGUE[value] or #value < 2 or value:match("Result$") ~= nil
+		end
+		local function compose(qualifier, kind)
+			if not qualifier then return nil end
+			qualifier = qualifier:gsub("%d+$", "")
+			while #qualifier > 22 do
+				local rest = qualifier:match("^%u+%l*[%d_]*(%u.*)$")
+				if not rest then qualifier = qualifier:sub(1, 22) break end
+				qualifier = rest
+			end
+			if qualifier == "" or qualifier:sub(-#kind) == kind then return qualifier ~= "" and qualifier or nil end
+			return qualifier .. kind
+		end
+		local function phrase(value, limit)
+			local words = {}
+			for word in value:gmatch("%a[%w]*") do
+				words[#words + 1] = word:sub(1, 1):upper() .. word:sub(2)
+				if #words == (limit or 3) or #table.concat(words) > 18 then break end
+			end
+			local joined = table.concat(words)
+			return #joined >= 3 and #joined <= 30 and joined or nil
+		end
+		local function literalOf(node)
+			return node.value and phrase(node.value:sub(2, -2):gsub("\\[%d%a]+", " "):gsub("%%[%d%.]*%a", " "))
+		end
+		local strong
+		strong = function(node)
+			local found = node and lastWord(node)
+			return found and found ~= "self" and found ~= "Self" and not vague(found) and found or nil
+		end
+		local function calleeOf(call)
+			local base = strip(call.base)
+			local word = pascal(call.method or base.key or base.value)
+			if not call.method and base.k == "name" and base.binding then word = nameOf(base.binding) end
+			return word and word:gsub("%d+$", ""), base
+		end
+		local ACTIONS = {}
+		for word in ("Get Set Find Create Make Build Load Fetch Read Calculate Calc Compute Parse Resolve Use To Generate Select Pick Lookup Try Wait Retrieve Obtain Query Extract Collect Gather Define Convert Format Merge Clone Copy Decode On Do Run Is Has Can Should Give Take Add Remove Update Apply Handle Init Start Stop Open Close Show Hide Send Fire Invoke Play Check Save Return"):gmatch("%a+") do ACTIONS[word] = true end
+		local function nounOf(word)
+			if not word then return nil end
+			local verb, rest = word:match("^(%u%l+)(%u.*)$")
+			if verb and ACTIONS[verb] and not vague(rest) then return rest end
+			return not vague(word) and word or nil
+		end
+		local function functionTitle(fn)
+			local title
+			if fn.binding then
+				local chosen = fn.binding.chosen or (not working[fn.binding] and nameOf(fn.binding))
+				title = chosen
+			else
+				title = pascal(fn.storedField or fn.fieldName or fn.globalName)
+			end
+			if (not title or vague(title)) and (fn.usedAt or fn).parent and (fn.usedAt or fn).parent.k == "call" then
+				local call = (fn.usedAt or fn).parent
+				local base = strip(call.base)
+				if call.method == "Connect" or call.method == "Once" or call.method == "connect" then title = strong(base)
+				elseif call.method then title = pascal(call.method)
+				else title = pascal(base.key) or strong(base) end
+			end
+			return title and not vague(title) and title or nil
+		end
+		local function contextOf(owner)
+			local steps = 0
+			while owner and steps < 12 do
+				local title = functionTitle(owner)
+				if title then return nounOf(title) end
+				owner = owner.parentOwner
+				steps += 1
+			end
+		end
+		local SUFFIX = {["+"] = "Sum", ["-"] = "Difference", ["*"] = "Product", ["/"] = "Ratio", ["%"] = "Remainder", ["^"] = "Power", ["//"] = "Quotient"}
+		local COMPARE = {["<"] = "Below", ["<="] = "UpTo", [">"] = "Above", [">="] = "AtLeast"}
+		local LIBRARY = {table = "List", string = "Text", math = "Number", buffer = "Buffer", bit32 = "Bits", utf8 = "Text", coroutine = "Thread", task = "Callback", os = "Time", debug = "Thread"}
+		local TAKES = {}
+		for word in ("Select Equip Unequip Delete Remove Destroy Open Close Render Use Sell Buy Purchase Spawn Track Add Register Upgrade Claim Hatch Insert Push Unregister Activate Deactivate Enable Disable Parse Encode Decode Serialize Deserialize Format Process Handle Show Hide Load Save Set Give Take Drop Pick Grab Attach Detach Validate Verify Normalize Clean Visit Print Draw Play Stop Kick Ban Teleport Damage Kill Heal Clone Copy Write Send Fire Emit Dispatch Schedule Filter Sort Queue Enqueue Highlight Preview Toggle Focus Mount Unmount Is Convert Create Update"):gmatch("%a+") do TAKES[word] = true end
+		local describe
+		local function short(node)
+			node = strip(node)
+			if node.k == "number" and node.value:match("^%d+$") and #node.value <= 5 then return node.value end
+			local word = strong(node)
+			return word and #word <= 14 and word or nil
+		end
+		describe = function(node, level)
+			node = strip(node)
+			level = level or 0
+			if not node or level > 4 then return nil end
+			if node.k == "name" or node.k == "field" then
+				local word = strong(node)
+				if word or node.k == "name" then return word end
+				local owner, key = strong(node.base), pascal(node.key)
+				owner = owner and (owner:match("^(%u.*%l)Details$") or owner:match("^(%u.*%l)Holder$") or owner:match("^(%u.*%l)Settings$") or owner)
+				return key and owner and compose(owner, key) or nil
+			end
+			if node.k == "call" then
+				local direct = fromCall(node)
+				local loaded = strip(node.base)
+				if loaded.value == "require" and not loaded.binding and node.args[1] then
+					local module = strip(node.args[1])
+					local word = direct and direct:gsub("%d+$", "")
+					if not word or #word < 2 then return nil end
+					if word ~= "Value" and word ~= "Result" and word ~= "Data" and word ~= "Parent" then return word end
+					return module.k == "field" and strong(module.base) and compose(strong(module.base), word) or "Loaded" .. word
+				end
+				if direct and not vague(direct) then return direct end
+				local word, base = calleeOf(node)
+				local owner = node.method and strong(base) or base.k == "field" and strong(base.base)
+				local firstArg = node.args[1] and strip(node.args[1])
+				local literal = firstArg and firstArg.k == "string" and firstArg.value:match("^.[%a_][%w_]*.$") and pascal(firstArg.value:sub(2, -2))
+				local simple = direct and direct:gsub("Result$", "")
+				local subject = (base.k == "name" and not base.binding or base.k == "field" and base.base.k == "name" and not base.base.binding) and firstArg and describe(firstArg, level + 1)
+				if subject then
+					if word == "Tostring" then return compose(subject, "Text") elseif word == "Tonumber" then return compose(subject, "Number")
+					elseif word == "Type" or word == "Typeof" then return compose(subject, "Type") elseif simple and #simple > 1 and simple ~= "Value" then return #subject <= 20 and simple .. subject or compose(subject, simple)
+					elseif word then return compose(subject, word) end
+				end
+				if literal and not vague(literal) and #literal > 2 then return literal end
+				if word == "Create" and base.k == "field" and owner then return "New" .. owner end
+				if word == "Clone" and owner then return compose(owner, "Clone") end
+				if word and base.k == "field" and not vague(word) then
+					local verb = word:match("^%u%l+") or word
+					if not ACTIONS[verb] and not GETTERS[verb] and not VERBS[verb] and not TAKES[verb] then return word end
+				end
+				if word and not vague(word) and not ACTIONS[word] and not GETTERS[word] then
+					return compose(nounOf(word) or word, "Output")
+				end
+				if owner then
+					owner = owner:gsub("Module$", ""):gsub("Service$", "")
+					local one = singular(owner)
+					if one and not vague(one) and (not simple or #simple < 2) and word and (GETTERS[word] or ACTIONS[word]) then return one end
+					return compose(owner, (simple and #simple > 1 and simple ~= owner and simple) or (word and VERBS[word]) or "Data")
+				end
+				local argument = firstArg and describe(firstArg, level + 1)
+				if argument then return compose(argument, simple and #simple > 1 and simple or "Output") end
+				return word and #word > 2 and not vague(word .. "ed") and compose(word, "Output") or nil
+			elseif node.k == "index" then
+				local collection = strong(node.base)
+				local one = collection and singular(collection)
+				if one and not vague(one) then return one end
+				local key = strip(node.index)
+				if key.k == "string" then
+					local word = phrase(key.value:sub(2, -2))
+					if word and not vague(word) then return word end
+				end
+				if collection then return compose(collection, "Entry") end
+				local word = describe(key, level + 1)
+				return word and compose(word, "Entry")
+			elseif node.k == "binary" then
+				local left, right = strip(node.left), strip(node.right)
+				if node.op == "and" then return describe(right, level + 1)
+				elseif node.op == "or" then return describe(left, level + 1) or describe(right, level + 1)
+				elseif node.op == ".." then
+					local piece = left.k == "string" and literalOf(left) or right.k == "string" and literalOf(right)
+					if piece and not vague(piece) then return compose(piece, "Text") end
+					local word = describe(left, level + 1) or describe(right, level + 1)
+					return word and compose(word, "Text")
+				elseif SUFFIX[node.op] then
+					local word = describe(left, level + 1)
+					if word and right.value == "1" and #word <= 24 then
+						if node.op == "+" then return word:match("^Next") and word or "Next" .. word elseif node.op == "-" then return word:match("^Previous") and word or "Previous" .. word end
+					end
+					word = word or describe(right, level + 1)
+					return word and compose(word, SUFFIX[node.op])
+				elseif COMPARE[node.op] then
+					local a, b = describe(left, level + 1), short(right)
+					if a and b and #a + #b < 26 then return "Is" .. a .. COMPARE[node.op] .. b end
+					if a then return compose("Is" .. a:sub(1, 20), COMPARE[node.op] .. "Limit") end
+					b = describe(right, level + 1)
+					return b and compose("Is" .. COMPARE[node.op], b)
+				else
+					local a = describe(left, level + 1)
+					local b = right.k == "string" and literalOf(right) or right.value == "nil" and "Nil" or short(right)
+					local join = node.op == "==" and "Is" or "IsNot"
+					if a and b and #a + #b < 28 then return a .. join .. b end
+					a = a or b and b ~= "Nil" and b
+					return a and compose(a, node.op == "==" and "Matches" or "Differs")
+				end
+			elseif node.k == "unary" then
+				local word = describe(node.inner, level + 1)
+				if not word then return nil end
+				if node.op == "#" then return compose(word, "Count") elseif node.op == "-" then return "Negative" .. word end
+				return #word <= 24 and (word:match("^Not") and word or "Not" .. word) or nil
+			elseif node.k == "ifelse" then
+				for _, value in ipairs(node.values) do
+					local word = describe(value, level + 1)
+					if word then return word end
+				end
+				local word = node.tests[1] and describe(node.tests[1], level + 1)
+				return word and compose(word, "Choice")
+			elseif node.k == "string" then
+				local word = literalOf(node)
+				return word and not vague(word) and compose(word, "Text") or nil
+			elseif node.k == "table" then
+				local first = node.fields[1]
+				if not first then return nil end
+				if first.key then
+					local key
+					for _, field in ipairs(node.fields) do
+						local word = pascal(field.key)
+						if word and not vague(word) then key = word break end
+					end
+					local callable = strip(first.value).k == "function"
+					return key and compose(key, callable and "Methods" or "Settings")
+				end
+				local word = describe(first.value, level + 1)
+				if word then return word:match("Settings$") and #word > 8 and word:sub(1, -9) .. "List" or plural(word) end
+			end
+		end
+		local CONVERT = {Tostring = true, Tonumber = true, Print = true, Warn = true, Error = true, Type = true, Typeof = true, Assert = true, Ipairs = true, Pairs = true, Next = true, Select = true, Unpack = true, Pcall = true}
+		local INSTANCE = {FindFirstChild = true, WaitForChild = true, GetChildren = true, GetDescendants = true, Destroy = true, Clone = true, IsA = true, GetAttribute = true, SetAttribute = true, FindFirstChildOfClass = true, FindFirstChildWhichIsA = true, IsDescendantOf = true, ClearAllChildren = true, GetPropertyChangedSignal = true, GetFullName = true}
+		local LIKELY = {OnServerEvent = "Player", OnServerInvoke = "Player", PlayerAdded = "Player", PlayerRemoving = "Player", CharacterAdded = "Character", CharacterRemoving = "Character",
+			Heartbeat = "DeltaTime", RenderStepped = "DeltaTime", Stepped = "DeltaTime", PreRender = "DeltaTime", PostSimulation = "DeltaTime", PreSimulation = "DeltaTime", PreAnimation = "DeltaTime",
+			InputBegan = "Input", InputEnded = "Input", InputChanged = "Input", Touched = "TouchedPart", TouchEnded = "TouchedPart", ChildAdded = "Child", ChildRemoved = "Child",
+			DescendantAdded = "Descendant", DescendantRemoving = "Descendant", Triggered = "Player", FocusLost = "EnterPressed", Chatted = "Message"}
+		local function evidence(binding)
+			local score, best, kind, loose = 0, nil, nil, nil
+			local fields, methods = {}, {}
+			local function offer(value, weight)
+				if value and weight > score and not vague(value) and #value <= 34 then score, best = weight, value end
+			end
+			local function sort(value) kind = kind or value end
+			for _, ref in ipairs(binding.refs) do
+				local node = ref.node
+				local parent = node.parent
+				if node.storedIn then
+					local collection = strong(node.storedIn)
+					local start = binding.writeValues[1] and strip(binding.writeValues[1])
+					local numeric = start and start.k == "binary" and start.op == "or" and strip(start.right).k == "number"
+					offer(collection and (numeric and compose(collection, "Amount") or singular(collection) or compose(collection, "Entry")), 5)
+				end
+				if node.assignedTo and node.assignedTo ~= binding and not working[node.assignedTo] then offer(nameOf(node.assignedTo), 4) end
+				if parent and parent.k == "index" and parent.index == node then
+					local collection = strong(parent.base)
+					offer(collection and compose(singular(collection) or collection, "Key"), 7)
+					sort("Key")
+				elseif parent and parent.k == "index" then sort("Map")
+				elseif parent and parent.k == "field" and parent.base == node then
+					fields[#fields + 1] = pascal(parent.key)
+				elseif parent and parent.k == "call" and parent.base == node then
+					if parent.method then methods[#methods + 1] = parent.method else sort("Callback") end
+				elseif parent and parent.k == "call" and node.position then
+					local parameter = parameterOf(node)
+					if parameter and not working[parameter] then
+						local word = nameOf(parameter)
+						offer(word, word:match("Input%d*$") and 1 or 6)
+					end
+					local word, base = calleeOf(parent)
+					local library = base.k == "field" and strip(base.base).k == "name" and not strip(base.base).binding and strip(base.base).value
+					if library == "table" and base.key == "insert" and node.position == 1 then
+						local item = parent.args[#parent.args]
+						local one = item ~= node and describe(item)
+						offer(one and plural(one), 5)
+						sort("List")
+					elseif library == "table" and base.key == "insert" then
+						local collection = strong(parent.args[1])
+						offer(collection and singular(collection), 5)
+					elseif library == "table" and base.key == "concat" and node.position == 1 then sort("Pieces")
+					elseif library and LIBRARY[library] then if node.position == 1 then sort(LIBRARY[library]) end
+					elseif word == "SetList" then sort("List")
+					elseif word == "Get" and base.k == "field" and node.position == 1 and #parent.args == 1 and (strong(base.base) or ""):match("^Sav") then offer("Player", 8)
+					elseif word == "Ipairs" or word == "Pairs" or word == "Next" then sort("List")
+					elseif word == "Tostring" then sort("Text")
+					elseif word and not CONVERT[word] and not parameter then
+						local noun = nounOf(word)
+						local owner = parent.method and strong(base) or base.k == "field" and strong(base.base)
+						if noun and not ACTIONS[noun] and not GETTERS[noun] and not VERBS[noun] and noun:match("%l%u") then offer(compose(noun, "Input"), 2)
+						elseif owner then loose = loose or compose(owner, "Input") end
+					end
+				elseif parent and parent.k == "binary" then
+					local other = strip(parent.left == node and parent.right or parent.left)
+					local word = other ~= node and (other.k == "name" or other.k == "field") and strong(other)
+					if COMPARE[parent.op] then offer(word and compose(word, "Limit"), 3) sort("Number")
+					elseif parent.op == "==" or parent.op == "~=" then
+						offer(word and compose(word, "Match"), 2)
+						if other.k == "string" then sort("Kind") end
+					elseif parent.op == ".." then sort("Text")
+					elseif SUFFIX[parent.op] then
+						offer(word and compose(word, (parent.op == "+" or parent.op == "-") and "Change" or "Factor"), 3)
+						sort("Number")
+					end
+				elseif parent and parent.k == "unary" and parent.op == "#" then sort("List") end
+			end
+			return best, kind, fields, methods, loose
+		end
+		local function describeFunction(fn, binding)
+			if #fn.body == 0 then return "Noop" end
+			for _, value in ipairs(fn.returns) do
+				local word = describe(value)
+				if word then return ACTIONS[word:match("^%u%l+") or ""] and word or "Get" .. word end
+			end
+			for i = #(fn.calls or {}), 1, -1 do
+				local call = fn.calls[i]
+				local word, base = calleeOf(call)
+				if word and base.binding ~= binding and #word > 1 and not word:match("^Handler") then
+					local subject = call.method and strong(base)
+					for _, arg in ipairs(call.args) do subject = subject or (strip(arg).k == "string" and literalOf(strip(arg)) or strong(arg)) end
+					subject = subject or base.k == "field" and strong(base.base)
+					if subject and #subject <= 24 and not vague(subject) then return (word:gsub("^Run(%u)", "%1")) .. subject end
+				end
+			end
+			for _, statement in ipairs(fn.body) do
+				if statement.k == "assign" and statement.target then
+					local word = strong(statement.target) or statement.target.k == "index" and strong(statement.target.base)
+					if word then return "Set" .. word end
+				end
+			end
+			local only = fn.returns[1] and strip(fn.returns[1])
+			if only and #fn.body == 1 and only.k == "constant" and only.value ~= "..." then return "Return" .. only.value:sub(1, 1):upper() .. only.value:sub(2) end
+			local context = contextOf(fn.parentOwner)
+			return context and compose(context, "Step")
+		end
+		local definitions, callers = {}, {}
+		for _, fn in ipairs(tokens.functions) do
+			local key = fn.storedField or fn.fieldName or fn.globalName
+			if key then definitions[key] = (definitions[key] or 0) + 1 end
+		end
+		for _, call in ipairs(tokens.calls) do
+			local base = strip(call.base)
+			local key = call.method or (base.k == "field" and base.key) or (base.k == "name" and not base.binding and base.value)
+			if key and definitions[key] == 1 then
+				callers[key] = callers[key] or {}
+				table.insert(callers[key], call)
+			end
+		end
+		local function sentBy(binding)
+			local fn = binding.fn
+			local list = {}
+			if fn.binding then
+				for _, ref in ipairs(fn.binding.refs) do
+					if ref.node.called and ref.node.parent then list[#list + 1] = ref.node.parent end
+				end
+			else
+				list = callers[fn.storedField or fn.fieldName or fn.globalName or ""] or list
+			end
+			for _, call in ipairs(list) do
+				local shift = call.method and 1 or 0
+				local value = call.args[binding.position - shift]
+				value = value and strip(value)
+				if value and (value.k ~= "name" or not value.binding or not working[value.binding]) and (value.k == "name" or value.k == "field" or value.k == "index" or value.k == "call") then
+					local word = describe(value)
+					if word and not vague(word) and not word:match("Input%d*$") and not word:match("^Script%u") and #word <= 30 then return (word:gsub("%d+$", "")) end
+				end
+			end
+		end
+		local refine
+		refine = function(binding, current)
+			local plain = current:gsub("%d+$", "")
+			if binding.kind == "for" and KEPT[plain] and #binding.refs > 0 then return nil end
+			if #binding.refs == 0 and binding.writes == 0 and (binding.kind == "param" or binding.kind == "for" or binding.multi) then return "_" end
+			if not vague(current) then return nil end
+			local context = contextOf(binding.owner)
+			local own
+			if binding.kind == "function" then
+				own = describeFunction(binding.fn, binding)
+				if own then return own end
+			end
+			if binding.kind == "param" then
+				local at = binding.fn.usedAt or binding.fn
+				local call = at.parent
+				local base = call and call.k == "call" and strip(call.base)
+				local role = base and base.key or binding.fn.storedField
+				local signal = base and call.method and base.k == "call" and strip(base.args[1] or base)
+				local happened = signal and signal.k == "string" and signal.value:match("^.(%u%l+) ?%u%l+ed.$")
+				if happened and binding.position == 1 and not vague(happened) then return happened end
+				local title = functionTitle(binding.fn)
+				local verb, object = (title or ""):match("^(%u%l+)(%u.*)$")
+				if base and base.key == "sort" and at.position == 2 and binding.position <= 2 then return binding.position == 1 and "Left" or "Right" end
+				local caller = sentBy(binding)
+				if caller then return caller end
+				if verb and TAKES[verb] and #binding.fn.params == 1 and not vague(object) and not object:match("s$") and #object <= 24 then return object end
+				if binding.position == 1 and LIKELY[role] then return LIKELY[role] end
+			end
+			if binding.kind == "local" then
+				local init = binding.init and strip(binding.init)
+				if binding.multi and binding.multiSlot > 1 then
+					local source = strip(binding.multi)
+					local word = source.k == "call" and describe(source)
+					if source.value == "..." then return (ORDINALS[binding.multiSlot] or "Extra") .. "Argument" end
+					local seen = evidence(binding)
+					if seen then return seen end
+					if word and ORDINALS[binding.multiSlot] then return compose(ORDINALS[binding.multiSlot], word) end
+				else
+					if init and init.value == "..." then return "FirstArgument" end
+					own = init and describe(init)
+					local source = own and init.k == "call" and strip(init.base)
+					if own and (not vague(own) or source and source.value == "require" and not source.binding) then return own end
+				end
+				for _, value in ipairs(binding.writeValues) do
+					own = describe(value)
+					if own and not vague(own) then return own end
+				end
+			end
+			if binding.kind == "for" and binding.iterated then
+				local iterated = strip(binding.iterated)
+				if iterated.k == "call" and not iterated.method and iterated.args[1] then iterated = strip(iterated.args[1]) end
+				local collection = describe(iterated)
+				if collection then return binding.position == 2 and (singular(collection) or compose(collection, "Entry")) or compose(singular(collection) or collection, binding.position == 1 and "Key" or "Detail") end
+			end
+			local best, kind, fields, methods, loose = evidence(binding)
+			if best then return best end
+			if binding.kind == "local" then
+				local init = binding.init and strip(binding.init)
+				local start = init
+				if not start or start.value == "nil" then start = binding.writeValues[1] and strip(binding.writeValues[1]) end
+				if start then
+					if start.k == "table" then
+						if assigned[binding] then
+							local word = nameOf(assigned[binding][1])
+							if not vague(word) then return plural(word) end
+						end
+						if fields[1] and not vague(fields[1]) then return compose(fields[1], "Settings") end
+						kind = kind == "Map" and "Map" or "List"
+					elseif start.value == "true" or start.value == "false" then kind = "State"
+						for _, ref in ipairs(binding.refs) do
+							if ref.node.written and ref.owner and ref.owner ~= binding.owner then
+								local title = functionTitle(ref.owner)
+								if title then return compose(nounOf(title) or title, "State") end
+							end
+						end
+					elseif start.k == "number" then kind = binding.compound and "Counter" or "Number"
+						if not context and init and start.value:match("^%d+$") then return binding.writes == 0 and "Constant" .. start.value or "Counter" end
+					elseif start.k == "string" then kind = "Text" end
+				end
+			end
+			for _, key in ipairs(fields) do
+				if not vague(key) then return context and compose(context, "Details") or compose(key, "Holder") end
+			end
+			for _, method in ipairs(methods) do
+				if INSTANCE[method] then return context and compose(context, "Instance") or "TargetInstance" end
+			end
+			if methods[1] then
+				local word = pascal(methods[1])
+				return context and compose(context, "Source") or word and compose(word, "Source")
+			end
+			if kind == "Callback" then return "Callback" end
+			if binding.kind == "function" then return context and compose(context, "Step") or "Routine" end
+			kind = kind or (binding.kind == "param" and "Input" or binding.kind == "for" and "Element" or "Outcome")
+			if context then return compose(context, kind) end
+			if loose and kind == "Input" then return loose end
+			if binding.kind == "param" then return (#binding.fn.params > 1 and ORDINALS[binding.position] or "Given") .. kind end
+			return "Script" .. kind
+		end
+
+		nameOf = function(binding)
+			binding = follow(binding)
+			if binding.chosen then return binding.chosen end
+			local current = baseOf(binding)
+			if working[binding] then return current end
+			working[binding] = true
+			if real[binding.name] then
+				working[binding] = nil
+				binding.chosen = current
+				return current
+			end
+			local rank = weak(current)
+			local fallback = rank == 0 and current
+			if binding.kind == "local" and binding.multi and strip(binding.multi).k == "call" then
+				local call = strip(binding.multi)
+				local base = strip(call.base)
+				local called = call.method or base.key or base.value
+				if (called == "useState" or called == "useReducer" or called == "useBinding") and binding.multiSlot <= 2 then
+					local state = binding.statement.bindings[binding.slot - binding.multiSlot + 1]
+					local setter = binding.statement.bindings[binding.slot - binding.multiSlot + 2]
+					local found = usage(state)
+					if not found and setter then
+						local setterName = usage(setter)
+						found = setterName and (setterName:match("^Set(%u.+)$") or setterName:match("^On(%u.+)Changed$"))
+					end
+					found = found or "State"
+					binding.chosen = binding.multiSlot == 1 and found or ("Set" .. found)
+					working[binding] = nil
+					return binding.chosen
+				end
+				if (called == "pcall" or called == "xpcall") and binding.multiSlot == 1 then fallback = "Success" end
+				if (called == "pcall" or called == "xpcall") and binding.multiSlot == 2 then
+					local found = usage(binding)
+					local callback = call.args[1] and strip(call.args[1])
+					local fn = callback and callback.k == "function" and callback
+					if callback and callback.k == "name" and callback.binding then fn = callback.binding.fn end
+					if not found and fn then
+						for _, value in ipairs(fn.returns) do
+							local candidate = fromValue(value)
+							if candidate and weak(candidate) == 0 then found = candidate break end
+						end
+					end
+					fallback = found or (fn and #fn.returns == 0 and "ErrorMessage") or "Response"
+				end
+			end
+			if not fallback and binding.multi and strip(binding.multi).k == "call" then
+				local call = strip(binding.multi)
+				local base = strip(call.base)
+				local fn = not call.method and base.k == "name" and base.binding and base.binding.fn
+				for _, list in ipairs(fn and fn.returnLists or {}) do
+					local candidate = list[binding.multiSlot] and fromValue(list[binding.multiSlot])
+					if candidate and weak(candidate) == 0 then fallback = candidate break end
+				end
+				local called = pascal(call.method or base.key or base.value)
+				if not fallback and called and #call.args >= 2 then
+					if called:match("^Read") and #binding.statement.bindings == 3 and binding.multiSlot == 2 then fallback = "Kind"
+					elseif binding.multiSlot == #binding.statement.bindings and (called:match("^Read") or called:match("^Write") or called:match("^Skip")) then fallback = "Cursor"
+					elseif binding.multiSlot == 1 and called:match("^Write") and #binding.statement.bindings > 1 then fallback = "Output" end
+				end
+			end
+			if not fallback then
+				local first = binding.init and not (binding.multi and binding.multiSlot > 1) and fromValue(binding.init)
+				local used, score, fields = usage(binding)
+				if first and weak(first) > 0 then first = nil end
+				if binding.kind == "param" then
+					local fn = binding.fn
+					local target = fn.storedField
+					if binding.position == 1 and target and target ~= "new" and next(fields) and not fields["()"] and binding.writes == 0 then
+						local base = strip(fn.storedBase)
+						local owner = base and base.k == "name" and base.binding
+						if owner and owner.classLike == nil then
+							owner.classLike = false
+							local init = owner.init and strip(owner.init)
+							if init and init.k == "call" and (init.method == "extend" or (strip(init.base).value == "setmetatable")) then owner.classLike = true end
+							for _, ref in ipairs(owner.refs) do
+								local parent = ref.node.parent
+								if ref.node.storedField == "__index" or (parent and parent.k == "field" and parent.key == "__index")
+									or (parent and parent.k == "call" and ref.node.position == 2 and strip(parent.base).value == "setmetatable") then owner.classLike = true end
+							end
+						end
+						if owner and owner.classLike then
+							binding.chosen = "self"
+							working[binding] = nil
+							return "self"
+						end
+					end
+				end
+				local writes
+				for _, value in ipairs(binding.writeValues) do
+					local candidate = fromValue(value)
+					if candidate and weak(candidate) == 0 then writes = candidate break end
+				end
+				if assigned[binding] and (current == "Lookup" or current == "Data" or current == "Map") then
+					local stored = assigned[binding][1]
+					local storedName = stored and nameOf(stored)
+					if storedName and weak(storedName) == 0 then
+						binding.stored = storedName
+						fallback = plural(storedName)
+					end
+				end
+				if binding.kind == "for" and binding.iterated then
+					local iterated = strip(binding.iterated)
+					local base = iterated
+					local called = iterated.k == "call" and not iterated.method and strip(iterated.base).value
+					if (called == "pairs" or called == "ipairs") and iterated.args[1] then base = strip(iterated.args[1]) end
+					local collection = base.k == "call" and fromCall(base) or lastWord(base)
+					if collection == "GetPlayers" then collection = "Players" elseif collection == "GetChildren" then collection = "Children" elseif collection == "GetDescendants" then collection = "Descendants" end
+					if binding.position == 2 and collection then
+						fallback = collection == "Children" and "Child" or singular(collection)
+						if fallback and weak(fallback) > 2 then fallback = nil end
+					end
+				end
+				if not fallback then
+					if score >= 6 then fallback = used
+					else fallback = first or writes or used end
+				end
+				if not fallback and binding.kind == "param" and not binding.asking then
+					binding.asking = true
+					local fn = binding.fn
+					local owner = fn.binding
+					if owner then
+						for _, ref in ipairs(owner.refs) do
+							local call = ref.node.parent
+							if call and call.k == "call" and ref.node.called and call.args[binding.position] then
+								local candidate = fromValue(call.args[binding.position])
+								if candidate and weak(candidate) == 0 then fallback = candidate break end
+							end
+						end
+					end
+					binding.asking = nil
+				end
+				if not fallback and binding.kind == "param" then
+					local fn = binding.fn
+					local role = fn.storedField or fn.fieldName or fn.globalName or (fn.binding and baseOf(fn.binding))
+					local word = pascal(role)
+					local LIFECYCLE = {shouldUpdate = {"NextProps", "NextState"}, willUpdate = {"NextProps", "NextState"}, didUpdate = {"PreviousProps", "PreviousState"}, init = {"InitialProps"},
+						getDerivedStateFromProps = {"NextProps", "PreviousState"}}
+					local shift = fn.params[1].chosen == "self" and 1 or 0
+					if LIFECYCLE[role] then fallback = LIFECYCLE[role][binding.position - shift] or (shift == 0 and LIFECYCLE[role][binding.position - 1]) or nil end
+					if word == "MapStateToProps" then fallback = binding.position == 1 and "State" or "OwnProps" elseif word == "MapDispatchToProps" then fallback = "Dispatch" end
+					if not fallback and word and binding.position == #fn.params and #fn.params == 2 then
+						local set = word:match("^Set(%u.+)$")
+						if set and weak(set) == 0 and #set <= 24 then fallback = set end
+					end
+					if not fallback and fields and fields["()"] then fallback = "Callback" end
+					if not fallback and binding.position == 1 and #fn.params <= 2 and fn.binding and next(fields) then
+						for _, call in ipairs(fn.calls or {}) do
+							local base = strip(call.base)
+							if (base.key or base.value or ""):lower():match("^createelement") then fallback = "Props" break end
+						end
+					end
+					local noun = word and #fn.params == 1 and (word:match("^Set(%u.+)$") or word:match("^On(%u.+)Changed$") or word:match("^Get(%u.+)Name$") or word:match("^Get(%u.+)By"))
+					if noun and weak(noun) == 0 then fallback = noun end
+					local at = fn.usedAt or fn
+					local call = at.parent
+					if not fallback and call and call.k == "call" and at.position then
+						local base = strip(call.base)
+						local method = call.method or base.key or base.value
+						local event = (method == "Connect" or method == "connect") and call.method and pascal(base.key)
+						if event == "Event" and base.base then event = lastWord(base.base) end
+						event = event and event:gsub("^On(%u)", "%1"):match("^(.+)Changed$")
+						if method == "new" and base.base and strip(base.base).k == "name" and lastWord(base.base) == "Promise" then
+							fallback = ({"Resolve", "Reject", "OnCancel"})[binding.position]
+						elseif event and binding.position == 1 and weak(event) == 0 then fallback = event
+						elseif method == "setState" then fallback = binding.position == 1 and "PreviousState" or "CurrentProps"
+						elseif method == "andThen" then fallback = "Response"
+						elseif method == "catch" then fallback = "ErrorMessage"
+						elseif method == "xpcall" then fallback = "ErrorMessage"
+						elseif method == "map" or method == "filter" or method == "forEach" or method == "find" or method == "findIndex" or method == "some" or method == "every" then 
+							local source = call.args[1] and at.position > 1 and lastWord(call.args[1])
+							source = source and singular(source)
+							fallback = binding.position == 1 and (source and weak(source) == 0 and source or "Entry") or "Index"
+						elseif method == "connect" or method == "UNSTABLE_connect2" then fallback = at.position == 1 and (binding.position == 1 and "State" or "OwnProps") or "Dispatch" end
+					end
+					if not fallback and fields and current == "Value" then
+						if fields.props or fields.state then fallback = "Component"
+						elseif next(fields) then
+							local count = 0
+							local methods = false
+							for key in pairs(fields) do
+								count += 1
+								if key:sub(1, 1) == ":" then methods = true end
+							end
+							if fields.alternate or fields.memoizedState or fields.stateNode then fallback = "Fiber"
+							else fallback = methods and "Object" or count >= 3 and "Options" or "Info" end
+						end
+					end
+				end
+				if not fallback and binding.kind == "local" and (current == "Flag" or current == "Result") and binding.init and strip(binding.init).value == "false" and #binding.writeValues > 0 then
+					local all = true
+					for _, value in ipairs(binding.writeValues) do if strip(value).value ~= "true" then all = false end end
+					if all then fallback = "Found" end
+				end
+				if not fallback and binding.kind == "function" then
+					fallback = used
+					for _, ref in ipairs(binding.refs) do
+						local call = ref.node.parent
+						if not fallback and call and call.k == "call" and ref.node.position then
+							local base = strip(call.base)
+							local method = call.method or base.key or base.value
+							if method == "Connect" or method == "Once" then
+								local event = lastWord(base)
+								fallback = event and weak(event) == 0 and "On" .. event:gsub("^On(%u)", "%1") or nil
+							elseif method == "useCallback" and call.assignedTo then
+								local callback = nameOf(call.assignedTo)
+								fallback = weak(callback) == 0 and callback or nil
+							elseif method == "connect" or method == "UNSTABLE_connect2" then
+								fallback = ref.node.position == 1 and "MapStateToProps" or "MapDispatchToProps"
+							end
+						end
+					end
+					local fn = binding.fn
+					if not fallback then
+						for _, value in ipairs(fn.returns) do
+							local candidate = strip(value).k ~= "table" and fromValue(value)
+							if candidate and weak(candidate) == 0 then
+								fallback = (candidate:match("^Is%u") or candidate:match("^Get%u") or candidate:match("^Has%u") or candidate:match("^Use%u")) and candidate or "Get" .. candidate
+								break
+							end
+						end
+					end
+					if not fallback and fn.calls then
+						for i = #fn.calls, 1, -1 do
+							local call = fn.calls[i]
+							local base = strip(call.base)
+							local word = pascal(call.method or base.key or base.value)
+							if base.k == "name" and base.binding then word = base.binding ~= binding and nameOf(base.binding) or nil end
+							if word and weak(word) == 0 and not SKIPPED_CALLS[word] and #word <= 30 then
+								local subject = call.method and lastWord(call.base)
+								subject = subject and weak(subject) == 0 and #word + #subject <= 32 and subject or ""
+								fallback = subject ~= "" and word .. subject or "Run" .. word
+								break
+							end
+						end
+					end
+				end
+				if not fallback and binding.kind == "param" and current == "Value" then
+					for _, ref in ipairs(binding.refs) do
+						local call = ref.node.parent
+						local base = call and call.k == "call" and ref.node.position == 1 and strip(call.base)
+						if base and (base.value == "type" or base.value == "typeof") and call.parent and call.parent.k == "binary" and call.parent.op == "==" then
+							local kind = strip(call.parent.right).value
+							local names = {['"number"'] = "Amount", ['"string"'] = "Text", ['"boolean"'] = "Enabled", ['"function"'] = "Callback", ['"Vector3"'] = "Position", ['"CFrame"'] = "Transform", ['"Color3"'] = "Color"}
+							if names[kind] and (not fallback or fallback == names[kind]) then fallback = names[kind] elseif kind then fallback = false break end
+						end
+					end
+					local typed = binding.typeAt and source:sub(tokens[binding.typeAt].from, tokens[binding.typeAt].from + 12)
+					if not fallback and typed and typed:match("^%(+%.%.%.any%)") then fallback = "Callback" end
+					if not fallback and typed and typed:match("^%(?{") then fallback = "Info" end
+				end
+				if not fallback and binding.kind == "param" and current == "Value" and #binding.refs == 0 then fallback = "Unused" end
+				local starting = binding.init and strip(binding.init)
+				if not starting or starting.value == "nil" then
+					starting = nil
+					for _, value in ipairs(binding.writeValues) do
+						if strip(value).value ~= "nil" then starting = strip(value) break end
+					end
+				end
+				if not fallback and starting and current == "Result" and binding.kind == "local" and not binding.multi then
+					local init = starting
+					if init.value == "true" or init.value == "false" then fallback = "Flag" elseif init.k == "table" then fallback = "Data" elseif init.k == "function" then fallback = "Callback" end
+					if init.k == "number" or (init.k == "unary" and init.op == "-") then fallback = "Amount"
+					elseif init.k == "string" then fallback = "Text"
+					elseif init.k == "index" then
+						local key = strip(init.index)
+						fallback = key.k == "unary" and key.op == "#" and "Last" or "Entry"
+					elseif init.k == "unary" and init.op == "not" then
+						local side = lastWord(init.inner)
+						fallback = side and weak(side) == 0 and #side <= 24 and "No" .. side or "Flag"
+					elseif init.k == "binary" then
+						if init.op == ".." then fallback = "Text"
+						elseif init.op == "<" or init.op == ">" or init.op == "<=" or init.op == ">=" then fallback = "Flag"
+						elseif init.op ~= "and" and init.op ~= "or" and init.op ~= "==" and init.op ~= "~=" then fallback = "Amount" end
+						local right = strip(init.right)
+						if init.op == "or" or init.op == "and" then
+							if right.k == "number" then fallback = "Amount" elseif right.k == "string" then fallback = "Text" elseif right.k == "table" then fallback = "Data"
+							elseif right.value == "true" or right.value == "false" then fallback = "Flag" end
+						end
+					elseif init.k == "ifelse" then
+						local last = strip(init.values[#init.values])
+						if last.k == "number" then fallback = "Amount" elseif last.k == "string" then fallback = "Text" elseif last.k == "table" then fallback = "Data" end
+					end
+					if fallback == "Amount" and binding.compound then fallback = "Total" end
+				end
+				if not fallback and binding.init then
+					local init = strip(binding.init)
+					if init.k == "binary" and (init.op == "==" or init.op == "~=") then
+						local side = lastWord(init.left)
+						if side and weak(side) == 0 and #side <= 24 then
+							local right = strip(init.right)
+							if right.value == "nil" then fallback = (init.op == "~=" and "Has" or "Missing") .. side
+							else fallback = init.op == "==" and "Is" .. side .. "Match" or side .. "Differs" end
+						end
+					end
+				end
+			end
+			local picked = refine(binding, fallback or current)
+			working[binding] = nil
+			binding.chosen = picked or fallback or current
+			return binding.chosen
+		end
+
+		for _, binding in ipairs(bindings) do
+			if not binding.alias and not binding.inlined then nameOf(binding) end
+		end
+		local function take(binding)
+			local taken = {}
+			local s = binding.scope
+			while s do
+				if s.final then for word in pairs(s.final) do taken[word] = true end end
+				s = s.parent
+			end
+			local base = binding.chosen
+			if KEYWORDS[base] then base = base .. "Value" end
+			local candidate, count = base, 1
+			while base ~= "_" and (taken[candidate] or free[candidate] or reserved[candidate]) do
+				count += 1
+				candidate = base .. (base:match("%d$") and "_" or "") .. count
+			end
+			binding.scope.final = binding.scope.final or {}
+			binding.scope.final[candidate] = true
+			binding.final = candidate
+		end
+		for _, binding in ipairs(bindings) do
+			if not binding.alias and not binding.inlined then take(binding) end
+		end
+
+		local wraps = {}
+		for _, list in ipairs(tokens.blocks) do
+			local count, order = 0, {}
+			for _, statement in ipairs(list) do
+				if not removed[statement.s] then
+					order[#order + 1] = statement
+					count += statement.k == "local" and #statement.bindings or statement.k == "localfunction" and 1 or 0
+				end
+			end
+			if count > 150 then
+				local function indexOf(token)
+					local low, high = 1, #order
+					while low < high do
+						local middle = (low + high + 1) // 2
+						if order[middle].s <= token then low = middle else high = middle - 1 end
+					end
+					return low
+				end
+				local function lastUse(statement)
+					local last = 0
+					local declared = statement.k == "local" and statement.bindings or statement.k == "localfunction" and {statement.binding} or {}
+					for _, binding in ipairs(declared) do
+						for _, ref in ipairs(binding.refs) do last = math.max(last, indexOf(ref.token)) end
+					end
+					return last, #declared
+				end
+				local i = 1
+				while i <= #order do
+					local stop, declared = lastUse(order[i])
+					local j = i + 1
+					while declared > 0 and j <= stop and stop - i <= 250 do
+						stop = math.max(stop, (lastUse(order[j])))
+						j += 1
+					end
+					if declared > 0 and stop > i and stop - i <= 250 and order[stop].k ~= "return" then
+						wraps[order[i].s] = order[stop].e
+						i = stop + 1
+					else
+						i += 1
+					end
+				end
+			end
+		end
+		local function indentAt(token)
+			local from = tokens[token].from
+			while from > 1 and source:sub(from - 1, from - 1) ~= "\n" do from -= 1 end
+			return source:match("^\t*", from)
+		end
+		local render
+		render = function(first, last)
+			local out = {}
+			local k = first
+			local gapFrom = tokens[first].from
+			while k <= last do
+				local statement = removed[k]
+				if wraps[k] then
+					local stop = wraps[k]
+					wraps[k] = nil
+					local indent = indentAt(k)
+					out[#out + 1] = source:sub(gapFrom, tokens[k].from - 1)
+					local raw = source:sub(tokens[k].from, tokens[stop].to)
+					local piece = render(k, stop)
+					if not raw:find("[[", 1, true) and not raw:find("[=", 1, true) then piece = piece:gsub("\n([^\n])", "\n\t%1") end
+					out[#out + 1] = "do\n" .. indent .. "\t" .. piece .. "\n" .. indent .. "end"
+					gapFrom = tokens[stop].to + 1
+					k = stop + 1
+				elseif statement and not (k == first and statement.rendering) then
+					local gap = source:sub(gapFrom, tokens[k].from - 1)
+					if gap:find("--", 1, true) then out[#out + 1] = gap:gsub("%s+$", "") end
+					k = statement.e + 1
+					gapFrom = tokens[statement.e].to + 1
+					local before, semicolon = tokens[statement.s - 1], tokens[k]
+					local opener = not before or before.text == "then" or before.text == "do" or before.text == "else" or before.text == "repeat"
+						or before.text == ";" or statement.opensBody
+					if opener and semicolon and semicolon.text == ";" then
+						gapFrom = semicolon.to + 1
+						k += 1
+					end
+				else
+					local token = tokens[k]
+					out[#out + 1] = source:sub(gapFrom, token.from - 1)
+					if inlined[k] then
+						local inner = inlined[k]
+						inner.rendering = true
+						local piece = "function" .. render(inner.binding.token + 1, inner.e)
+						local depthHere, depthThere = #indentAt(k), #indentAt(inner.s)
+						if depthHere > depthThere then piece = piece:gsub("\n([^\n])", "\n" .. ("\t"):rep(depthHere - depthThere) .. "%1") end
+						out[#out + 1] = piece
+					elseif token.binding then
+						out[#out + 1] = follow(token.binding).final or token.text
+					else
+						out[#out + 1] = token.text
+					end
+					gapFrom = token.to + 1
+					k += 1
+				end
+			end
+			return table.concat(out)
+		end
+		if #tokens == 0 then return source end
+		local head = source:sub(1, tokens[1].from - 1)
+		return ((head .. render(1, #tokens)):gsub("^\n+", "")) .. source:sub(tokens[#tokens].to + 1)
+	end
+end
+
 local function safeDecompile(bytecode, moduleName)
 	local ok, source, status = pcall(decompile, bytecode, moduleName)
 	if not ok then
@@ -6768,6 +9092,15 @@ local function safeDecompile(bytecode, moduleName)
 	end
 	pcall(function() source = foldSpareLocals(source) end)
 	pcall(function() source = nameTables(source) end)
+	do
+		local worked, polished = pcall(function() return Polish(source, Decompile.Names()) end)
+		local compile = loadstring or load
+		if worked and polished:match("%S") then
+			local called, chunk = true, true
+			if compile then called, chunk = pcall(compile, polished) end
+			if called and chunk ~= nil then source = polished end
+		end
+	end
 	local trimmed = source:gsub("^%s+", ""):gsub("%s+$", "")
 	if trimmed == "" or trimmed == "return" then
 		return "", "MORAL | empty script"
@@ -6783,7 +9116,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.4.0")
+print("Version : 1.6.0")
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
 })
