@@ -4694,9 +4694,9 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			local alt = findIdx(jumpTarget(gate.pc, gate.d))
 			local exit = alt and ins[alt - 1]
 			if alt and alt > first + 1 and alt <= last and exit and exit.name == "JUMPIF" and exit.a == dest
-				and findIdx(jumpTarget(exit.pc, exit.d)) == join then
+				and findIdx(jumpTarget(exit.pc, exit.d)) == join and (last == join - 1 or ins[last + 1].name == "JUMPIF") then
 				local value = armExpression(first + 1, alt - 2, dest, join)
-				local rest = value and valueChain(alt, join, dest)
+				local rest = value and valueChain(alt, join, dest, last + 1)
 				if rest then
 					return function()
 						local guard = renderCond(gate, true)
@@ -4711,11 +4711,12 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		return compareArm(first, last, dest)
 	end
 
-	valueChain = function(start, join, dest)
+	valueChain = function(start, join, dest, stop)
+		stop = stop or join
 		local ops, arms = {}, {}
 		local s0 = start
 		local j = start
-		while j < join do
+		while j < stop do
 			local op = ins[j]
 			if (op.name == "JUMPIF" or op.name == "JUMPIFNOT") and op.a == dest and findIdx(jumpTarget(op.pc, op.d)) == join then
 				local arm = valueArm(s0, j - 1, dest, join)
@@ -4727,7 +4728,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			end
 			j += 1
 		end
-		local last = valueArm(s0, join - 1, dest, join)
+		local last = valueArm(s0, stop - 1, dest, join)
 		if not last then return nil end
 		arms[#arms + 1] = last
 		return function()
@@ -7400,7 +7401,7 @@ local function nameTables(source)
 	return table.concat(lines, "\n")
 end
 
-local Polish
+local Polish, Tidy
 do
 	local KEYWORDS = {}
 	for word in ("and break do else elseif end false for function if in local nil not or repeat return then true until while continue"):gmatch("%a+") do KEYWORDS[word] = true end
@@ -7686,7 +7687,12 @@ do
 			end
 			return left
 		end
-		expression = function() return binary(0) end
+		expression = function()
+			local node = binary(0)
+			node.owner_ = owner
+			tokens.expressions[#tokens.expressions + 1] = node
+			return node
+		end
 		body = function(s)
 			local node = {s = s, params = {}, returns = {}, parentOwner = owner}
 			tokens.functions[#tokens.functions + 1] = node
@@ -7756,17 +7762,18 @@ do
 				end
 			elseif x == "if" then
 				node.k = "if"
+				tokens.branches[#tokens.branches + 1] = node
 				at += 1
-				expression()
+				node.tests, node.bodies = {expression()}, {}
 				expect("then")
-				push() block() pop()
+				push() node.bodies[1] = block() pop()
 				while true do
 					if accept("elseif") then
-						expression()
+						node.tests[#node.tests + 1] = expression()
 						expect("then")
-						push() block() pop()
+						push() node.bodies[#node.bodies + 1] = block() pop()
 					elseif accept("else") then
-						push() block() pop()
+						push() node.bodies[#node.bodies + 1] = block() pop()
 						expect("end")
 						break
 					else
@@ -7777,7 +7784,7 @@ do
 			elseif x == "while" then
 				node.k = "while"
 				at += 1
-				expression()
+				expression().test = true
 				expect("do")
 				push() block() pop()
 				expect("end")
@@ -7792,7 +7799,7 @@ do
 				push()
 				block()
 				expect("until")
-				expression()
+				expression().test = true
 				pop()
 			elseif x == "for" then
 				node.k = "for"
@@ -7892,13 +7899,14 @@ do
 				local x = text()
 				if x == "end" or x == "else" or x == "elseif" or x == "until" then break end
 				list[#list + 1] = statement()
+				list[#list].parentList = list
 				if list[#list].k == "return" then break end
 			end
 			list.list = true
 			tokens.blocks[#tokens.blocks + 1] = list
 			return list
 		end
-		tokens.blocks, tokens.calls, tokens.functions = {}, {}, {}
+		tokens.blocks, tokens.calls, tokens.functions, tokens.expressions, tokens.branches = {}, {}, {}, {}, {}
 		push()
 		block()
 		if at <= #tokens then error("trailing") end
@@ -7924,6 +7932,449 @@ do
 		if value:match("[^aeiou]y$") then return value:sub(1, -2) .. "ies" end
 		if value:match("s$") or value:match("x$") or value:match("ch$") or value:match("sh$") then return value .. "es" end
 		return value .. "s"
+	end
+
+	local PURE_FREE = {}
+	for word in ("typeof type tonumber tostring rawget rawequal rawlen select"):gmatch("%a+") do PURE_FREE[word] = true end
+	local PURE_LIBRARY = {math = true, string = true, bit32 = true, utf8 = true, vector = true}
+	local PURE_CONSTRUCTOR = {}
+	for word in ("Vector3 Vector2 CFrame UDim UDim2 Color3 NumberRange Rect"):gmatch("%w+") do PURE_CONSTRUCTOR[word] = true end
+	local IMPURE_MEMBER = {gsub = true, random = true, randomseed = true, gmatch = true}
+	local PURE_METHOD = {}
+	for word in ("FindFirstChild FindFirstChildOfClass FindFirstChildWhichIsA FindFirstAncestor FindFirstAncestorOfClass FindFirstAncestorWhichIsA IsA IsDescendantOf IsAncestorOf GetAttribute HasTag"):gmatch("%w+") do PURE_METHOD[word] = true end
+	local FIXED_FREE = {game = true, workspace = true, script = true, Enum = true, math = true, string = true, table = true, shared = true, _G = true}
+	local COMPARES = {["=="] = true, ["~="] = true, ["<"] = true, [">"] = true, ["<="] = true, [">="] = true}
+
+	local function tidyRound(source)
+		local tokens = lex(source)
+		do
+			local line, position = 1, 1
+			for _, token in ipairs(tokens) do
+				for _ in source:sub(position, token.from - 1):gmatch("\n") do line += 1 end
+				token.line = line
+				for _ in token.text:gmatch("\n") do line += 1 end
+				position = token.to + 1
+			end
+		end
+		parse(tokens)
+		local edits = {}
+		local function slice(first, last) return source:sub(tokens[first].from, tokens[last].to) end
+		local function strip(node)
+			while node.k == "paren" do node = node.inner end
+			return node
+		end
+		local function keyOf(node)
+			node = strip(node)
+			if node.key_ then return node.key_ end
+			local parts = {}
+			for i = node.s, node.e do parts[#parts + 1] = tokens[i].text end
+			node.key_ = table.concat(parts, " ")
+			return node.key_
+		end
+		local function pureCall(node)
+			local base = node.base
+			if node.method then return PURE_METHOD[node.method] == true end
+			if base.k == "name" then return not base.binding and PURE_FREE[base.value] == true end
+			if base.k == "field" and base.base.k == "name" and not base.base.binding then
+				local library = base.base.value
+				return PURE_LIBRARY[library] and not IMPURE_MEMBER[base.key] or PURE_CONSTRUCTOR[library] == true or library == "table" and base.key == "find"
+			end
+			return false
+		end
+		local function each(node, visit)
+			if visit(node) == false then return end
+			if node.inner then each(node.inner, visit) end
+			if node.left then each(node.left, visit) each(node.right, visit) end
+			if node.base then each(node.base, visit) end
+			if node.index then each(node.index, visit) end
+			for _, list in ipairs({node.args or {}, node.tests or {}, node.values or {}}) do
+				for _, child in ipairs(list) do each(child, visit) end
+			end
+			for _, field in ipairs(node.fields or {}) do
+				if field.index then each(field.index, visit) end
+				each(field.value, visit)
+			end
+		end
+		local function clockCall(node)
+			local base = node.base
+			if node.method then return false end
+			if base.k == "name" then return not base.binding and (base.value == "tick" or base.value == "time") end
+			return base.k == "field" and base.base.k == "name" and not base.base.binding and base.base.value == "os" and (base.key == "clock" or base.key == "time")
+		end
+		local function quiet(node)
+			if node.quiet_ == nil then
+				local ok = true
+				each(node, function(child)
+					if child.k == "function" then return false end
+					if child.k == "call" and not pureCall(child) and not clockCall(child) then ok = false end
+				end)
+				node.quiet_ = ok
+			end
+			return node.quiet_
+		end
+		local function repeatable(node)
+			if node.repeat_ == nil then
+				local ok = true
+				each(node, function(child)
+					if child.k == "function" or child.k == "table" or child.k == "call" and not pureCall(child) then ok = false return false end
+				end)
+				node.repeat_ = ok
+			end
+			return node.repeat_
+		end
+		local function steady(node, owner)
+			local ok = true
+			each(node, function(child)
+				if child.k == "field" or child.k == "index" or child.k == "call" then ok = false return false end
+				if child.k == "unary" and child.op == "#" then ok = false return false end
+				if child.k == "name" then
+					local binding = child.binding
+					if not binding then
+						if not FIXED_FREE[child.value] then ok = false end
+					elseif binding.writes > 0 then
+						if binding.owner ~= owner then ok = false end
+						for _, ref in ipairs(binding.refs) do
+							if ref.node.written and ref.owner ~= owner then ok = false end
+						end
+					end
+				end
+			end)
+			return ok
+		end
+		local function solid(node)
+			node = strip(node)
+			if node.k == "string" or node.k == "number" or node.k == "table" or node.k == "function" then return true end
+			if node.k == "constant" and node.value == "true" then return true end
+			if node.k == "unary" then return node.op ~= "not" and (node.inner.k == "number" or node.op == "#") end
+			if node.k == "call" and not node.method and node.base.k == "field" and node.base.base.k == "name" and not node.base.base.binding then
+				return PURE_CONSTRUCTOR[node.base.base.value] == true
+			end
+			return false
+		end
+		local function boolean(node, depth)
+			node = strip(node)
+			depth = depth or 0
+			if depth > 6 then return false end
+			if node.k == "constant" then return node.value == "true" or node.value == "false" end
+			if node.k == "unary" then return node.op == "not" end
+			if node.k == "binary" then
+				if COMPARES[node.op] then return true end
+				return (node.op == "and" or node.op == "or") and boolean(node.left, depth + 1) and boolean(node.right, depth + 1)
+			end
+			if node.k == "name" and node.binding and node.binding.writes == 0 and node.binding.kind == "local" and node.binding.init then
+				return boolean(node.binding.init, depth + 1)
+			end
+			return node.k == "call" and node.method ~= nil and (node.method == "IsA" or node.method == "IsDescendantOf" or node.method == "IsAncestorOf" or node.method == "HasTag")
+		end
+		local owner_
+		local function polar(node)
+			node = strip(node)
+			local truth = true
+			while node.k == "unary" and node.op == "not" do
+				truth = not truth
+				node = strip(node.inner)
+			end
+			if node.k == "binary" and (node.op == "==" or node.op == "~=") then
+				if node.op == "~=" then truth = not truth end
+				return keyOf(node.left) .. " == " .. keyOf(node.right), truth, node
+			end
+			return keyOf(node), truth, node
+		end
+		local function learn(node, truth, facts)
+			node = strip(node)
+			if node.k == "unary" and node.op == "not" then return learn(node.inner, not truth, facts) end
+			if node.k == "binary" and (node.op == "and" or node.op == "or") and truth == (node.op == "and") then
+				return learn(node.right, truth, learn(node.left, truth, facts))
+			end
+			local out = {}
+			local calm = quiet(node)
+			for key, fact in pairs(facts) do
+				if calm or fact.steady then out[key] = fact end
+			end
+			if repeatable(node) then
+				local key, side = polar(node)
+				out[key] = {truth = side == truth, steady = steady(node, owner_)}
+			end
+			return out
+		end
+		local function known(node, facts)
+			if not repeatable(node) then return nil end
+			local key, side = polar(node)
+			local fact = facts[key]
+			if fact then return fact.truth == side end
+			return nil
+		end
+		local changed = false
+		local simplify
+		local function constant(value) return {op = "const", truth = value} end
+		local function chain(node, facts, test)
+			local op = node.op
+			local items = {}
+			local function flatten(child)
+				local bare = strip(child)
+				if bare.k == "binary" and bare.op == op then flatten(bare.left) flatten(bare.right) else items[#items + 1] = child end
+			end
+			flatten(node)
+			local go = op == "and"
+			local out, sources = {}, {}
+			local pure = true
+			for i, item in ipairs(items) do
+				local last = i == #items
+				local state = known(item, facts)
+				local tree
+				if state == nil then
+					tree = simplify(item, facts, test)
+					if tree.op == "const" then state = tree.truth end
+				end
+				if state == go then
+					local drop = not last or test
+					if not drop and #out > 0 then
+						local before = sources[#sources]
+						drop = keyOf(before) == keyOf(item) or boolean(before) and boolean(item)
+					end
+					if drop then
+						changed = true
+					else
+						out[#out + 1], sources[#sources + 1] = {op = "leaf", node = item}, item
+					end
+				elseif state ~= nil then
+					if test and pure then changed = true return constant(not go) end
+					out[#out + 1], sources[#sources + 1] = {op = "leaf", node = item}, item
+					if not last then changed = true end
+					break
+				else
+					out[#out + 1], sources[#sources + 1] = tree, item
+					if not go and not last and solid(item) then changed = true break end
+				end
+				pure = pure and quiet(item) and repeatable(item)
+				facts = learn(item, go, facts)
+			end
+			if #out == 0 then return constant(go) end
+			if #out == 1 then return out[1] end
+			return {op = op, list = out}
+		end
+		simplify = function(node, facts, test)
+			local bare = strip(node)
+			if test then
+				local state = known(bare, facts)
+				if state ~= nil then changed = true return constant(state) end
+			end
+			if bare.k == "binary" and (bare.op == "and" or bare.op == "or") then return chain(bare, facts, test) end
+			if bare.k == "unary" and bare.op == "not" then
+				local before = changed
+				local inner = simplify(bare.inner, facts, true)
+				if inner.op == "const" then
+					if test then return constant(not inner.truth) end
+					changed = before
+					return {op = "leaf", node = node}
+				end
+				if inner.op == "leaf" and inner.node == bare.inner then return {op = "leaf", node = node} end
+				return {op = "not", inner = inner}
+			end
+			if bare.k == "ifelse" then
+				local tests, values = {}, {}
+				for i, condition in ipairs(bare.tests) do
+					local tree = simplify(condition, facts, true)
+					if tree.op == "const" then
+						if tree.truth then
+							values[#values + 1] = simplify(bare.values[i], facts, test)
+							if #tests == 0 then return values[1] end
+							return {op = "ifelse", tests = tests, values = values}
+						end
+					else
+						tests[#tests + 1] = tree
+						values[#values + 1] = simplify(bare.values[i], learn(condition, true, facts), test)
+						if values[#values].op == "const" then values[#values] = {op = "leaf", node = bare.values[i]} end
+						facts = learn(condition, false, facts)
+					end
+				end
+				local final = simplify(bare.values[#bare.values], facts, test)
+				if final.op == "const" then final = {op = "leaf", node = bare.values[#bare.values]} end
+				if #tests == 0 then return final end
+				values[#values + 1] = final
+				return {op = "ifelse", tests = tests, values = values}
+			end
+			return {op = "leaf", node = node}
+		end
+		local function show(tree, place)
+			if tree.op == "leaf" then
+				local node = tree.node
+				local bare = strip(node)
+				if bare.k == "binary" and (bare.op == "and" or bare.op == "or") or bare.k == "ifelse" then
+					local text = slice(bare.s, bare.e)
+					return place == "top" and text or "(" .. text .. ")"
+				end
+				if place == "not" and bare.k == "binary" then return "(" .. slice(bare.s, bare.e) .. ")" end
+				if place == "top" and bare.k == "call" and not bare.method then return "(" .. slice(bare.s, bare.e) .. ")" end
+				if bare.k == "binary" or bare.k == "name" or bare.k == "field" or bare.k == "index" or bare.k == "unary" then return slice(bare.s, bare.e) end
+				return slice(node.s, node.e)
+			elseif tree.op == "not" then
+				local text = "not " .. show(tree.inner, "not")
+				return text
+			elseif tree.op == "ifelse" then
+				local parts = {}
+				for i, condition in ipairs(tree.tests) do
+					parts[#parts + 1] = (i == 1 and "if " or "elseif ") .. show(condition, "test") .. " then " .. show(tree.values[i], "value")
+				end
+				local text = table.concat(parts, " ") .. " else " .. show(tree.values[#tree.values], "value")
+				return (place == "top" or place == "test") and text or "(" .. text .. ")"
+			end
+			local parts = {}
+			for i, item in ipairs(tree.list) do parts[i] = show(item, tree.op == "or" and #tree.list == 2 and item.op == "and" and "plain" or tree.op) end
+			local text = table.concat(parts, " " .. tree.op .. " ")
+			if place == "top" or place == "test" or place == "plain" then return text end
+			return "(" .. text .. ")"
+		end
+		local function free(first, last)
+			local from, to = tokens[first].from, tokens[last].to
+			if source:sub(from, to):find("--", 1, true) then return false end
+			for _, edit in ipairs(edits) do
+				if from <= edit.to and to >= edit.from then return false end
+			end
+			return true
+		end
+		local function put(from, to, text) edits[#edits + 1] = {from = from, to = to, text = text} end
+		local function lineStart(token)
+			local from = tokens[token].from
+			while from > 1 and source:sub(from - 1, from - 1):match("[ \t]") do from -= 1 end
+			return from
+		end
+		local function erase(node)
+			local to = tokens[node.e].to
+			put(lineStart(node.s), source:sub(to + 1, to + 1) == "\n" and to + 1 or to, "")
+		end
+		local function bodyText(list, shift)
+			if #list == 0 then return "" end
+			local from = tokens[list[1].s].from
+			local text = source:sub(from, tokens[list[#list].e].to)
+			if shift ~= 0 and not text:find("[[", 1, true) and not text:find("[=", 1, true) then
+				if shift < 0 then text = text:gsub("\n\t", "\n") else text = text:gsub("\n([^\n])", "\n\t%1") end
+			end
+			return text
+		end
+		local visitIf
+		local function ends(list)
+			local tail = list[#list]
+			return tail ~= nil and (tail.k == "return" or tail.k == "break")
+		end
+		local function visitBlock(list, facts)
+			for _, statement in ipairs(list) do
+				if statement.k == "if" then
+					statement.visited = true
+					facts = visitIf(statement, facts, list) or {}
+				else
+					facts = {}
+				end
+			end
+		end
+		visitIf = function(node, facts, parent)
+			owner_ = node.owner
+			local branches, dirty = {}, false
+			for i, condition in ipairs(node.tests) do
+				changed = false
+				local tree = simplify(condition, facts, true)
+				if tree.op == "const" then
+					dirty = true
+					if tree.truth then
+						branches[#branches + 1] = {body = node.bodies[i]}
+						break
+					end
+				else
+					branches[#branches + 1] = {test = tree, changed = changed, source = condition, body = node.bodies[i], facts = learn(condition, true, facts)}
+					facts = learn(condition, false, facts)
+				end
+				if i == #node.tests and node.bodies[i + 1] then branches[#branches + 1] = {body = node.bodies[i + 1], facts = facts} end
+			end
+			if dirty and free(node.s, node.e) then
+				local indent = source:sub(lineStart(node.s), tokens[node.s].from - 1)
+				if #branches == 0 then
+					erase(node)
+					return
+				end
+				if not branches[1].test then
+					local list = branches[1].body
+					local needs = false
+					if ends(list) and free(node.s, parent[#parent].e) then
+						put(tokens[node.s].from, tokens[parent[#parent].e].to, bodyText(list, -1))
+						return
+					end
+					for _, statement in ipairs(list) do
+						if statement.k == "local" or statement.k == "localfunction" then needs = true end
+					end
+					needs = #parent > 1 and (needs or ends(list))
+					if #list == 0 then
+						erase(node)
+					elseif needs then
+						put(tokens[node.s].from, tokens[node.e].to, "do\n" .. indent .. "\t" .. bodyText(list, 0) .. "\n" .. indent .. "end")
+					else
+						put(tokens[node.s].from, tokens[node.e].to, bodyText(list, -1))
+					end
+					return
+				end
+				local parts = {}
+				for i, branch in ipairs(branches) do
+					if branch.test then
+						local text = branch.changed and show(branch.test, "test") or slice(branch.source.s, branch.source.e)
+						parts[#parts + 1] = (i == 1 and "if " or indent .. "elseif ") .. text .. " then"
+					else
+						parts[#parts + 1] = indent .. "else"
+					end
+					if #branch.body > 0 then parts[#parts + 1] = indent .. "\t" .. bodyText(branch.body, 0) end
+				end
+				put(tokens[node.s].from, tokens[node.e].to, table.concat(parts, "\n") .. "\n" .. indent .. "end")
+				return
+			end
+			for _, branch in ipairs(branches) do
+				if branch.changed and free(branch.source.s, branch.source.e) then
+					put(tokens[branch.source.s].from, tokens[branch.source.e].to, show(branch.test, "test"))
+				end
+				visitBlock(branch.body, branch.facts or {})
+				owner_ = node.owner
+			end
+			if node.bodies[#node.tests + 1] then return nil end
+			for _, body in ipairs(node.bodies) do
+				if not ends(body) then return nil end
+			end
+			return facts
+		end
+		for _, node in ipairs(tokens.branches) do
+			if not node.visited then visitBlock(node.parentList, {}) end
+		end
+		table.sort(tokens.expressions, function(a, b)
+			if a.s ~= b.s then return a.s < b.s end
+			return a.e > b.e
+		end)
+		for _, node in ipairs(tokens.expressions) do
+			local bare = strip(node)
+			if bare.k == "binary" and (bare.op == "and" or bare.op == "or") or bare.k == "unary" and bare.op == "not" or bare.k == "ifelse" then
+				owner_ = node.owner_
+				changed = false
+				local tree = simplify(node, {}, node.test == true)
+				if changed and tree.op ~= "const" and free(node.s, node.e) then
+					local text = show(tree, node.test and "test" or "top")
+					put(tokens[node.s].from, tokens[node.e].to, text)
+				end
+			end
+		end
+		if #edits == 0 then return source, 0 end
+		table.sort(edits, function(a, b) return a.from < b.from end)
+		local out, position = {}, 1
+		for _, edit in ipairs(edits) do
+			out[#out + 1] = source:sub(position, edit.from - 1)
+			out[#out + 1] = edit.text
+			position = edit.to + 1
+		end
+		out[#out + 1] = source:sub(position)
+		return table.concat(out), #edits
+	end
+
+	Tidy = function(source)
+		for _ = 1, 40 do
+			local worked, text, count = pcall(tidyRound, source)
+			if not worked or count == 0 then break end
+			source = text
+		end
+		return source
 	end
 
 	Polish = function(source, bases, anonymous, reserved, real)
@@ -9100,6 +9551,12 @@ local function safeDecompile(bytecode, moduleName)
 			if compile then called, chunk = pcall(compile, polished) end
 			if called and chunk ~= nil then source = polished end
 		end
+		local tidied = Tidy(source)
+		if tidied ~= source and tidied:match("%S") then
+			local called, chunk = true, true
+			if compile then called, chunk = pcall(compile, tidied) end
+			if called and chunk ~= nil then source = tidied end
+		end
 	end
 	local trimmed = source:gsub("^%s+", ""):gsub("%s+$", "")
 	if trimmed == "" or trimmed == "return" then
@@ -9116,7 +9573,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.6.0")
+print("Version : 1.6.1")
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
 })
