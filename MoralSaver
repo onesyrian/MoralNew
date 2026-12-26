@@ -2131,22 +2131,28 @@ function Session:WriteDocument(Write)
 	Write("</roblox>")
 end
 
+local function CleanFileName(Name)
+	Name = string.gsub(Name, "[^%w%s_%-%(%)]", "")
+	Name = string.gsub(Name, "%s+", " ")
+	return string.sub(string.match(Name, "^%s*(.-)%s*$"), 1, 120)
+end
+
+local function ReadGameName()
+	local Success, Name = pcall(function() return CleanFileName(game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name) end)
+	return Success and Name ~= "" and Name or "place " .. game.PlaceId
+end
+
 function Session:ChooseName()
 	local Settings = self.Settings
 	local Name = Settings.FileName
 	if type(Name) ~= "string" or Name == "" then
-		local PlaceName = tostring(game.PlaceId)
-		pcall(function() PlaceName ..= " " .. game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name end)
+		Name = ReadGameName()
 		if Settings.IsModel then
 			local Target = Settings.Object or Settings.ExtraInstances[1]
-			Name = "model " .. PlaceName .. " " .. (Target and Target.Name or "")
-		else
-			Name = "place " .. PlaceName
+			Name ..= " " .. (Target and Target.Name or "")
 		end
 	end
-	Name = string.gsub(Name, "[^%w%s_%-%(%)]", "")
-	Name = string.gsub(Name, "%s+", " ")
-	Name = string.sub(string.match(Name, "^%s*(.-)%s*$"), 1, 120)
+	Name = CleanFileName(Name)
 	return Name ~= "" and Name or "moral save"
 end
 
