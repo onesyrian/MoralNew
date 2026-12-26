@@ -1522,6 +1522,34 @@ function StatusBar:Destroy()
 	if StatusBar.Current == self then StatusBar.Current = nil end
 end
 
+local WATERMARK_LINES = { "Saved by Andy @onesyrian", "Moral Decompiler" }
+local WATERMARK_SYMBOLS = {
+	"~", "^", "*", "#", "%", "$", "=", "+", "|", "/", "\\", ":", ";", "!", "?", ".", ",", "'", "`", "{", "}", "(", ")", "_", "-",
+	"§", "¤", "¦", "¬", "±", "¿", "¡", "†", "‡", "•", "◊", "◆", "◇", "○", "●", "□", "■", "▲", "▼", "░", "▒", "▓",
+	"╬", "╫", "╪", "┼", "≈", "≠", "≡", "∞", "∆", "∑", "∩", "Ω", "Ξ", "Ψ", "Ж", "Ѫ", "λ", "π", "ø", "æ", "þ",
+}
+
+local function RandomSymbols(Shortest, Longest)
+	local Symbols = {}
+	for Position = 1, math.random(Shortest, Longest) do Symbols[Position] = WATERMARK_SYMBOLS[math.random(#WATERMARK_SYMBOLS)] end
+	return table.concat(Symbols)
+end
+
+local function CreateWatermark(Choice)
+	local TextLines = type(Choice) == "string" and string.split(Choice, "\n") or WATERMARK_LINES
+	local Lines = {}
+	for _, TextLine in ipairs(TextLines) do
+		if math.random(2) == 1 then table.insert(Lines, RandomSymbols(8, 30)) end
+		local Line = RandomSymbols(2, 9)
+		for Word in string.gmatch(string.gsub(TextLine, "%]", ")"), "%S+") do Line ..= " " .. Word .. " " .. RandomSymbols(3, 12) end
+		table.insert(Lines, Line)
+	end
+	table.insert(Lines, math.random(#Lines + 1), RandomSymbols(8, 30))
+
+	local Level = string.rep("=", math.random(0, 6))
+	return "--[" .. Level .. "[\n" .. table.concat(Lines, "\n") .. "\n]" .. Level .. "]\n\n"
+end
+
 local DefaultSettings = {
 	FileName = false,
 	Format = "rbxl",
@@ -1570,6 +1598,7 @@ local DefaultSettings = {
 	ShowStatus = true,
 	Anonymous = false,
 	Info = false,
+	Watermark = false,
 	Debug = false,
 }
 
@@ -2603,7 +2632,9 @@ local function EncodeSlots(self, Node, Plan, Values, FirstSlot, ProtectFirst)
 		CurrentSlot = Slot
 		local Property = Properties[Slot]
 		if Slot == SourceSlot then
-			if Group then self:Collect(Group, Property, Node.Source or "") else Lines[Slot] = Xml.Source(Node.Source or "") end
+			local Source = Node.Source or ""
+			if self.Settings.Watermark then Source = CreateWatermark(self.Settings.Watermark) .. Source end
+			if Group then self:Collect(Group, Property, Source) else Lines[Slot] = Xml.Source(Source) end
 			continue
 		end
 
