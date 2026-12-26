@@ -1928,7 +1928,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 	local isTest
 	local renderCond
 
-	local flush
+	local flush, flushDependents
 
 	local function hasLaterMention(afterPc, r)
 		for _, i2 in ipairs(ins) do
@@ -2642,7 +2642,11 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		end
 	end
 
-	local function flushDependents(w, r, name, atPc)
+	local function hasCall(text)
+		return type(text) == "string" and text:gsub("function%(", ""):find("[%w_%]%)\"]%(") ~= nil
+	end
+
+	flushDependents = function(w, r, name, atPc)
 		if type(name) ~= "string" or not isIdent(name) then return end
 		local pattern = "%f[%w_]" .. name .. "%f[^%w_]"
 		for s = 0, proto.maxstacksize - 1 do
@@ -2650,6 +2654,12 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if s ~= r and e and not e.emitted then
 				local text = e.tablelit and table.concat(e.fields, "\n") or e.text
 				if text and text:find(pattern) then flush(w, s, atPc) end
+			elseif s ~= r and e and not declared[s] and e.text and e.text:find(pattern) and not hasCall(e.text) then
+				local index = atPc and pcToIdx[atPc]
+				if index and not writes(ins[index], s) and liveFrom(index + 1, s) then
+					reg[s] = { text = e.text, pure = true, emitted = false }
+					flush(w, s, atPc)
+				end
 			end
 		end
 	end
@@ -2667,10 +2677,6 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			end
 		end
 		return false
-	end
-
-	local function hasCall(text)
-		return type(text) == "string" and text:gsub("function%(", ""):find("[%w_%]%)\"]%(") ~= nil
 	end
 
 	local function operandsPure(...)
@@ -2913,6 +2919,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			return
 		end
 		if e.home then
+			flushDependents(w, r, e.home.text, atPc)
 			w:put(assignText(e.home.text, e.text))
 			reg[r] = e.home
 			declared[r] = true
@@ -3459,11 +3466,58 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		w.indent -= 1
 		w:put("end")
 	end
+	local function settleStale(w, written, first, after, atPc, repeats)
+		for r in pairs(written) do
+			local e = reg[r]
+			local name = e and declared[r] and e.text
+			if name and isLocalName(name) and (e.joined or e.captured or liveFrom(first, r) or liveFrom(after, r)) then
+				local pattern = "%f[%w_]" .. name .. "%f[^%w_]"
+				for s = 0, proto.maxstacksize - 1 do
+					local held = reg[s]
+					if s ~= r and held and not declared[s] and not held.tablelit and held.text and held.text:find(pattern)
+						and not (held.emitted and hasCall(held.text))
+						and (liveFrom(after, s) or (repeats and liveFrom(first, s))) then
+						if held.emitted then reg[s] = { text = held.text, pure = true, emitted = false } end
+						flush(w, s, atPc)
+					end
+				end
+			end
+		end
+	end
+	local function startText(r, first, atPc)
+		local e = reg[r]
+		if not e or (e.emitted and not declared[r] and hasCall(e.text)) then return nil end
+		return get(r, atPc)
+	end
+	local function leavesOuter(index, dest)
+		local back = ins[index - 1]
+		if back.name ~= "JUMPBACK" or not dest or not loopAction(dest) then return false end
+		for j = pcToIdx[jumpTarget(back.pc, back.d)] or index, index - 2 do
+			if destAt[j] == dest then return true end
+		end
+		return false
+	end
+	local function declareCarried(w, first, last, exit, atPc, limit)
+		local written = collectBranchWrites(first, last)
+		settleStale(w, written, first, exit, atPc, true)
+		for r in pairs(written) do
+			local e = reg[r]
+			if e and r < limit and not (declared[r] and isLocalName(e.text)) and (liveFrom(first, r) or liveFrom(exit, r)) then
+				local current = startText(r, first, atPc) or "nil"
+				if not (declared[r] and isLocalName(reg[r].text)) then
+					local nm = regname(r, atPc)
+					w:put("local " .. nm .. (current ~= "nil" and (" = " .. current) or ""))
+					declared[r], declaredLv[r] = true, nil
+					reg[r] = { text = nm, pure = true, emitted = true }
+				end
+			end
+		end
+	end
 	local function emitLoopBody(w, first, last, exit, step, breakAlt)
 		local outer = activeLoop
 		local carried = {}
 		for r in pairs(collectBranchWrites(first, last)) do
-			if declared[r] and (liveFrom(first, r) or liveFrom(exit, r)) then carried[r] = true end
+			if declared[r] and (liveFrom(first, r) or liveFrom(exit, r) or (step and liveFrom(step, r))) then carried[r] = true end
 		end
 		activeLoop = {exit = exit, step = step, exitTarget = skipJumps(exit), carried = carried, breakAlt = breakAlt, breakFlag = pendingBreakFlag,
 			breakRaws = breakAlt and pendingBreakRaws}
@@ -4211,7 +4265,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local unconditional = name == "JUMP" or name == "JUMPX" or name == "JUMPBACK"
 				local prevOp = ins[idx - 1]
 				local exitEmpty = conditional and regionExit and regionExit.cont == idx + 1 and dest and regionExit.set[dest]
-				if unconditional and name ~= "JUMPBACK" and not isLeader[pc] and prevOp and (prevOp.name == "JUMP" or prevOp.name == "JUMPX" or prevOp.name == "JUMPBACK") then
+				if unconditional and name ~= "JUMPBACK" and not isLeader[pc] and prevOp and (prevOp.name == "JUMP" or prevOp.name == "JUMPX" or prevOp.name == "JUMPBACK") and not leavesOuter(idx, dest) then
 				elseif target ~= pc + i.len and not exitEmpty then
 					local action = loopAction(dest)
 					if not action and dest and ins[dest].name == "RETURN" and ins[dest].b == 1 then action = "return" end
@@ -6233,6 +6287,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					end
 					stableKeep(fromIdx, regionEnd, keep)
 					flushAll(w, i.pc, i, keep)
+					settleStale(w, branchWrites, thenStart, afterIdx, i.pc, false)
 
 					local function armType(r)
 						local found
@@ -6429,6 +6484,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				render = function(w)
 					local startText, limitText, stepText = get(a + 2, i.pc), get(a, i.pc), get(a + 1, i.pc)
 					flushAll(w, i.pc)
+					declareCarried(w, bodyStart, bodyEnd, exitIdx, i.pc, a)
 					if tail then declareTail(w, tail) end
 					local flagName = flagged and uniqueName("Found", nameCounters)
 					local joins
@@ -6486,6 +6542,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					local prior = reg[a] and reg[a].prior
 					local genText, stateText, ctrlText = get(a, i.pc), get(a + 1, i.pc), get(a + 2, i.pc)
 					flushAll(w, i.pc)
+					declareCarried(w, bodyStart, bodyEnd, exitIdx, i.pc, a)
 					local restore = snapshot()
 					local names = {}
 					for k = 0, nvars - 1 do
@@ -6583,14 +6640,15 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 
 		prepareLoop = function(w, first, last, exitIdx, atPc)
 			flushAll(w, atPc)
+			settleStale(w, collectBranchWrites(first, last), first, exitIdx, atPc, true)
 			local joined = {}
 			for r in pairs(collectBranchWrites(first, last)) do
 				local named = declared[r] and reg[r] and isLocalName(reg[r].text)
 				if reg[r] and (reg[r].captured or reg[r].joined) and named then
 					joined[r] = true
-				elseif liveFrom(exitIdx, r) then
+				elseif liveFrom(exitIdx, r) or (not named and liveFrom(first, r)) then
 					if not named then
-						local current = reg[r] and get(r, atPc)
+						local current = startText(r, first, atPc)
 						local nm = regname(r, atPc)
 						w:put("local " .. nm .. ((current and current ~= "nil") and (" = " .. current) or ""))
 						declared[r], declaredLv[r] = true, nil
@@ -10057,7 +10115,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.9.0")
+print("Version : 1.9.1")
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
 })
