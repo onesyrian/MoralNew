@@ -1010,18 +1010,41 @@ local TARGETS = {JUMPX = 4, LOADB = 3}
 for name in pairs(BCRead.JUMPD) do TARGETS[name] = 1 end
 for name in pairs(BCRead.FASTCALLC) do TARGETS[name] = 2 end
 
-local function isBranchy(name)
-	return BRANCHY[name] == true
+local NEG = {["=="] = "~=", ["~="] = "==", ["<"] = ">=", [">="] = "<", ["<="] = ">", [">"] = "<="}
+local MIRROR = {["<"] = ">", ["<="] = ">=", [">"] = "<", [">="] = "<=", ["=="] = "==", ["~="] = "~="}
+local TESTS = {JUMPIF = true, JUMPIFNOT = true}
+for name in pairs(CMP_JUMP) do TESTS[name] = true end
+local function namesLike(pattern)
+	local set = {}
+	for _, def in pairs(BCRead.OPS) do
+		if def[1]:match(pattern) then set[def[1]] = true end
+	end
+	return set
 end
+local IS_GPREP, IS_FOR, IS_SET, IS_SETTABLE = namesLike("^FORGPREP"), namesLike("^FOR"), namesLike("^SET"), namesLike("^SETTABLE")
+local IS_GETTABLE, IS_LOAD, IS_FAST, IS_JUMPX = namesLike("^GETTABLE"), namesLike("^LOAD"), namesLike("^FASTCALL"), namesLike("^JUMPX")
+local IS_XEQ, ENDS_K, IS_CALL, IS_NAMECALL = namesLike("^JUMPXEQ"), namesLike("K$"), namesLike("^CALL"), namesLike("^NAMECALL")
+for name in pairs(IS_XEQ) do TESTS[name] = true end
 
 local function writes(op, r)
-	local name = op.name
-	if WRITES_A[name] then return op.a == r end
-	if name == "CALL" or name == "CALLFB" then return r >= op.a and (op.c == 0 or r < op.a + op.c - 1) end
-	if name == "NAMECALL" or name == "NAMECALLUDATA" then return op.a == r or op.a + 1 == r end
-	if name == "GETVARARGS" then return r >= op.a and (op.b == 0 or r < op.a + op.b - 1) end
-	if name == "FORGLOOP" then return r >= op.a + 3 and r < op.a + 3 + op.aux % 256 end
-	return false
+	return r >= op.low and r <= op.high
+end
+
+local function markAccess(op)
+	local name, a = op.name, op.a
+	local low, high = 1, 0
+	if WRITES_A[name] then
+		low, high = a, a
+	elseif name == "CALL" or name == "CALLFB" then
+		low, high = a, op.c == 0 and 255 or a + op.c - 2
+	elseif name == "NAMECALL" or name == "NAMECALLUDATA" then
+		low, high = a, a + 1
+	elseif name == "GETVARARGS" then
+		low, high = a, op.b == 0 and 255 or a + op.b - 2
+	elseif name == "FORGLOOP" then
+		low, high = a + 3, a + 2 + op.aux % 256
+	end
+	op.low, op.high, op.reads = low, high, READS[name]
 end
 
 local decompileProto
@@ -1150,15 +1173,7 @@ local function aliveOf(ins, final)
 	return alive
 end
 
-local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon, upvalNames, nameCounters, moduleName, issues, upvalStable, context)
-	local parentNames = nameCounters
-	nameCounters = parentNames and table.clone(parentNames) or {}
-	for _, global in ipairs(proto.k) do
-		if global.kind == "import" and global.iid then
-			local first = decodeImport(proto, global.iid):match("^[%w_]+")
-			if first then nameCounters[first] = 1 end
-		end
-	end
+local function prepareInstructions(proto)
 	local ins = disasmlib.instructions(proto)
 	local jumpy = false
 	do
@@ -1253,7 +1268,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			local targeted
 			for k = 1, #ins - 2 do
 				local op, jmp, nxt = ins[k], ins[k + 1], ins[k + 2]
-				local candidate = jmp.name == "JUMP" and (FLIP[op.name] or op.name:match("^JUMPXEQK")) and branchTo(op) == nxt.pc
+				local candidate = jmp.name == "JUMP" and (FLIP[op.name] or IS_XEQ[op.name]) and branchTo(op) == nxt.pc
 				if candidate and not targeted then
 					targeted = {}
 					for _, other in ipairs(ins) do
@@ -1290,7 +1305,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 						if same then
 							local prev = ins[Y - 1]
 							local nm = prev.name
-							local writesA = nm:match("^GET") or nm:match("^LOAD") or nm == "MOVE" or nm == "CALL" or nm == "CALLFB"
+							local writesA = nm:match("^GET") or IS_LOAD[nm] or nm == "MOVE" or nm == "CALL" or nm == "CALLFB"
 								or nm:match("^ADD") or nm:match("^SUB") or nm:match("^MUL") or nm:match("^DIV") or nm:match("^IDIV") or nm:match("^MOD")
 								or nm:match("^POW") or nm == "AND" or nm == "OR" or nm == "ANDK" or nm == "ORK" or nm == "CONCAT" or nm == "NOT"
 								or nm == "MINUS" or nm == "LENGTH" or nm == "NEWTABLE" or nm == "DUPTABLE"
@@ -1343,7 +1358,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 								good = false
 							elseif op.name == "JUMP" then
 								if stops(ins[src - 1]) and not incoming[src] then deads[#deads + 1] = src else good = false end
-							elseif bcread.JUMPD[op.name] and op.name ~= "JUMPBACK" and not op.name:match("^FOR") then
+							elseif bcread.JUMPD[op.name] and op.name ~= "JUMPBACK" and not IS_FOR[op.name] then
 								local jT
 								for k = src + 1, math.min(#ins, src + 12) do
 									if incoming[k] then break end
@@ -1440,7 +1455,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 						if not straight(op) then ok = false break end
 						if not bcread.FASTCALLC[op.name] then size += 1 end
 					end
-					if ok and T and size > 0 and size <= 12 and not ins[T].name:match("^FOR") and ins[T].name ~= "JUMPBACK" then
+					if ok and T and size > 0 and size <= 12 and not IS_FOR[ins[T].name] and ins[T].name ~= "JUMPBACK" then
 						for _, src in ipairs(jumps) do
 							local skip = false
 							for _, from in ipairs(incoming[T]) do
@@ -1521,6 +1536,87 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			ins = out
 		end
 	end
+	return ins, jumpy
+end
+
+local prepared = {}
+local function cloneAll(list)
+	local copies = table.create(#list)
+	for k, op in ipairs(list) do copies[k] = table.clone(op) end
+	return copies
+end
+local function preparedInstructions(proto)
+	local known = prepared[proto]
+	if type(known) == "table" then return cloneAll(known.ins), known.jumpy end
+	local ins, jumpy = prepareInstructions(proto)
+	prepared[proto] = known and {ins = cloneAll(ins), jumpy = jumpy} or true
+	return ins, jumpy
+end
+
+local function hasField(fields, label)
+	local known = fields.known
+	if not known then
+		known = {count = 0, labels = {}}
+		fields.known = known
+	end
+	local labels = known.labels
+	for k = known.count + 1, #fields do
+		local field = fields[k]
+		local initial, found = string.byte(field, 1), nil
+		if initial == 91 then
+			local stop = string.byte(field, 2) == 34 and skipQuote(field, 3, 34)
+			if stop and string.sub(field, stop, stop + 3) == "] = " then found = string.sub(field, 1, stop) end
+		else
+			found = string.match(field, "^([%a_][%w_]*) = ")
+		end
+		if found then labels[found] = true end
+	end
+	known.count = #fields
+	return labels[label] == true
+end
+
+local function quotedConstants(proto)
+	local known = proto.quoted
+	if not known then
+		known = {}
+		proto.quoted = known
+		for _, k in ipairs(proto.k) do
+			if type(k.value) == "string" then
+				local text = quote(k.value)
+				if known[text] == nil then known[text] = k.value end
+			end
+		end
+	end
+	return known
+end
+
+local function localsOf(proto)
+	local known = proto.localsByReg
+	if not known then
+		known = {}
+		proto.localsByReg = known
+		for _, lv in ipairs(proto.locvars) do
+			local list = known[lv.reg]
+			if not list then
+				list = {}
+				known[lv.reg] = list
+			end
+			list[#list + 1] = lv
+		end
+	end
+	return known
+end
+
+local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon, upvalNames, nameCounters, moduleName, issues, upvalStable, context)
+	local parentNames = nameCounters
+	nameCounters = parentNames and table.clone(parentNames) or {}
+	for _, global in ipairs(proto.k) do
+		if global.kind == "import" and global.iid then
+			local first = decodeImport(proto, global.iid):match("^[%w_]+")
+			if first then nameCounters[first] = 1 end
+		end
+	end
+	local ins, jumpy = preparedInstructions(proto)
 	if not jumpy then
 		tailCandidates[proto] = {}
 	else
@@ -1563,7 +1659,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					found[#found + 1] = k
 					break
 				end
-				if reach <= k + 1 and ins[k + 1] and ins[k + 1].name ~= "CAPTURE" and not op.name:match("^FASTCALL") and (incoming[k + 1] or reach == k + 1) then
+				if reach <= k + 1 and ins[k + 1] and ins[k + 1].name ~= "CAPTURE" and not IS_FAST[op.name] and (incoming[k + 1] or reach == k + 1) then
 					found[#found + 1] = k
 				end
 			end
@@ -1603,7 +1699,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 						if op.name ~= "JUMP" then
 							local c = put(op)
 							c.name = FLIP[op.name]
-							if op.name:match("^JUMPX") then
+							if IS_JUMPX[op.name] then
 								c.aux = op.aux >= 2 ^ 31 and op.aux - 2 ^ 31 or op.aux + 2 ^ 31
 							end
 							aim(c, ins[k + 1].pc)
@@ -1662,6 +1758,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 	local byPc = {}
 	for _, i in ipairs(ins) do
 		byPc[i.pc] = i
+		markAccess(i)
 		if i.name == "GETGLOBAL" or i.name == "SETGLOBAL" then
 			local key = proto.k[i.aux + 1]
 			if key and isIdent(key.value) then nameCounters[key.value] = 1 end
@@ -1688,11 +1785,13 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 
 	local maskedLocals = {}
 	local bareProto = next(proto.locvars) == nil
+	local localsByReg = localsOf(proto)
 	local function findLocalVar(r, atPc)
-		if bareProto then return nil end
+		local list = not bareProto and localsByReg[r]
+		if not list then return nil end
 		local best, bestStart = nil, -1
-		for _, lv in ipairs(proto.locvars) do
-			if lv.reg == r and lv.name and not maskedLocals[lv] and atPc >= lv.startpc and atPc <= lv.endpc and lv.startpc > bestStart then
+		for _, lv in ipairs(list) do
+			if lv.name and not maskedLocals[lv] and atPc >= lv.startpc and atPc <= lv.endpc and lv.startpc > bestStart then
 				best, bestStart = lv, lv.startpc
 			end
 		end
@@ -1845,9 +1944,11 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		for idx = startIdx, endIdx do
 			local i2 = ins[idx]
 			if i2 then
+				local low, high = i2.low, i2.high
+				if low > high then continue end
 				local name2 = i2.name
-				if WRITES_A[name2] then
-					regs[i2.a] = true
+				if low == high and high < 255 and name2 ~= "FORGLOOP" then
+					regs[low] = true
 				elseif name2 == "CALL" or name2 == "CALLFB" then
 					if i2.c and i2.c >= 2 then
 						for r = i2.a, i2.a + i2.c - 2 do
@@ -1962,7 +2063,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 	end
 
 	local function readsRegister(i2, r)
-		local kind = READS[i2.name]
+		local kind = i2.reads
 		if not kind then return false end
 		if kind == 1 then return i2.a == r end
 		if kind == 2 then return i2.b == r end
@@ -2029,7 +2130,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if name ~= "RETURN" then
 				local dest = destAt[j]
 				if BRANCHY[name] then
-					fallsThrough[j] = not (name == "JUMP" or name == "JUMPBACK" or name == "JUMPX" or name:match("^FORGPREP") ~= nil)
+					fallsThrough[j] = not (name == "JUMP" or name == "JUMPBACK" or name == "JUMPX" or IS_GPREP[name] == true)
 				else
 					fallsThrough[j] = not (name == "LOADB" and op.c ~= 0)
 				end
@@ -2049,7 +2150,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			live = table.create(#ins, false)
 			liveCache[r] = live
 			local stack, top, final = {}, 0, 0
-			for _, j in ipairs(readersOf[r] or {}) do
+			for _, j in readersOf[r] or {} do
 				live[j] = true
 				top += 1
 				stack[top] = j
@@ -2138,7 +2239,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if i2.name == "GETVARARGS" and i2.b and i2.b >= 2 and r >= i2.a and r <= i2.a + i2.b - 2 then
 				return nil
 			end
-			if isBranchy(i2.name) then
+			if BRANCHY[i2.name] then
 				return nil
 			end
 		end
@@ -2167,7 +2268,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		for j = index + 1, math.min(n, index + 4096) do
 			local op = ins[j]
 			local name = op.name
-			if isLeader[op.pc] or isBranchy(name) or name == "RETURN" or name == "CLOSEUPVALS"
+			if isLeader[op.pc] or BRANCHY[name] or name == "RETURN" or name == "CLOSEUPVALS"
 				or name == "SETGLOBAL" or name == "SETUPVAL" then
 				return false
 			end
@@ -2201,14 +2302,14 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		local nextOp = idx and ins[idx + 1]
 		if not nextOp or isLeader[nextOp.pc] then return false end
 		local ok = (CMP_JUMP[nextOp.name] and ((nextOp.a == r and nextOp.aux == op.a) or (nextOp.aux == r and nextOp.a == op.a)))
-			or (ARITH[nextOp.name] and not nextOp.name:match("K$") and nextOp.b == r and nextOp.c == op.a)
+			or (ARITH[nextOp.name] and not ENDS_K[nextOp.name] and nextOp.b == r and nextOp.c == op.a)
 			or (nextOp.name == "CONCAT" and nextOp.b == r and nextOp.c == op.a and op.a == r + 1)
 			or ((nextOp.name == "SETTABLEKS" or nextOp.name == "SETTABLEN" or nextOp.name == "SETUDATAKS") and nextOp.b == r and nextOp.a == op.a)
 		if not ok then return false end
 		for s = r + 1, op.a - 1 do
 			if reg[s] and not reg[s].emitted and not reg[s].pure then return false end
 		end
-		local dest = isBranchy(nextOp.name) and pcToIdx[jumpTarget(nextOp.pc, nextOp.d)]
+		local dest = BRANCHY[nextOp.name] and pcToIdx[jumpTarget(nextOp.pc, nextOp.d)]
 		if liveFrom(idx + 2, r) and not (WRITES_A[nextOp.name] and nextOp.a == r) then return false end
 		if dest and liveFrom(dest, r) then return false end
 		return true
@@ -2230,12 +2331,12 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if not bcread.FASTCALLC[name] then
 				if readsRegister(o, r) then
 					local ok = ((name == "CALL" or name == "CALLFB") and r > o.a and (o.b == 0 or r < o.a + o.b))
-						or (ARITH[name] and not name:match("K$") and o.b == r and o.c ~= r)
+						or (ARITH[name] and not ENDS_K[name] and o.b == r and o.c ~= r)
 						or (CMP_JUMP[name] and o.a ~= o.aux)
 						or (name == "CONCAT" and o.b == r)
 					if not ok then return false end
 					if liveFrom(j + 1, r) and not writes(o, r) then return false end
-					if isBranchy(name) then
+					if BRANCHY[name] then
 						local dest = pcToIdx[jumpTarget(o.pc, o.d)]
 						if not dest or liveFrom(dest, r) then return false end
 					end
@@ -2289,7 +2390,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				if (op.name == "AND" or op.name == "OR") and op.c == r and op.b ~= r and reg[op.b] and not reg[op.b].emitted and not reg[op.b].pure then return false end
 				return writes(op, r) or not liveFrom(j + 1, r)
 			end
-			if isBranchy(op.name) and readsRegister(op, r) then
+			if BRANCHY[op.name] and readsRegister(op, r) then
 				local dest = pcToIdx[jumpTarget(op.pc, op.d)]
 				return dest and dest > j and not liveFrom(dest, r) and not liveFrom(j + 1, r)
 			end
@@ -2298,7 +2399,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				if op.c == 0 or r < op.a + op.c - 1 or r > op.a then return true end
 				for k = j + 1, math.min(n, j + 32) do
 					local nextOp = ins[k]
-					if isLeader[nextOp.pc] or isBranchy(nextOp.name) or readsRegister(nextOp, r) then return false end
+					if isLeader[nextOp.pc] or BRANCHY[nextOp.name] or readsRegister(nextOp, r) then return false end
 					if nextOp.name == "RETURN" then return true end
 					if WRITES_A[nextOp.name] and nextOp.a == r then return true end
 					if not WRITES_A[nextOp.name] then return false end
@@ -2325,7 +2426,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		if not nextOp or isLeader[nextOp.pc] or not ARITH[nextOp.name] then return false end
 		if op.name ~= "GETTABLEKS" and op.name ~= "GETTABLEN" and op.name ~= "GETUDATAKS" then return false end
 		if not readsRegister(nextOp, r) then return false end
-		if not nextOp.name:match("K$") and nextOp.b == r and nextOp.c == r then return false end
+		if not ENDS_K[nextOp.name] and nextOp.b == r and nextOp.c == r then return false end
 		if nextOp.a ~= r and liveFrom(index + 2, r) then return false end
 		if exportPc == op.pc then return false end
 		fieldArithmetic[nextOp.pc] = true
@@ -2359,7 +2460,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				return take(op.c) and take(op.b)
 			elseif ARITH[name] then
 				if name == "SUBRK" or name == "DIVRK" then return take(op.c) end
-				if name:match("K$") then return take(op.b) end
+				if ENDS_K[name] then return take(op.b) end
 				return take(op.c) and take(op.b)
 			elseif name == "CALL" or name == "CALLFB" then
 				if op.b < 1 or op.c ~= 2 or j ~= storeIndex - 1 then return false end
@@ -2459,7 +2560,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				return take(op.c) and take(op.b)
 			elseif ARITH[name] then
 				if name == "SUBRK" or name == "DIVRK" then return take(op.c) end
-				if name:match("K$") then return take(op.b) end
+				if ENDS_K[name] then return take(op.b) end
 				return take(op.c) and take(op.b)
 			elseif name == "CALL" or name == "CALLFB" then
 				if op.c ~= 2 and not multi then return false end
@@ -2535,7 +2636,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			local more = false
 			for j = storeIndex + 1, math.min(n, storeIndex + 400) do
 				if ins[j].name == "SETLIST" and ins[j].a == store.a then more = ins[j].aux == store.aux + store.c - 1 break end
-				if isLeader[ins[j].pc] or isBranchy(ins[j].name) or writes(ins[j], store.a) then break end
+				if isLeader[ins[j].pc] or BRANCHY[ins[j].name] or writes(ins[j], store.a) then break end
 			end
 			if not more then wrapPc[lastCall.pc] = true end
 		end
@@ -2561,7 +2662,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				if readsRegister(op, r) then
 					return writes(op, r) and op.name ~= "FORGLOOP" and not STATEMENT_OPS[op.name]
 				end
-				if writes(op, r) or isBranchy(op.name) or STATEMENT_OPS[op.name] then return false end
+				if writes(op, r) or BRANCHY[op.name] or STATEMENT_OPS[op.name] then return false end
 				if (op.name == "CALL" or op.name == "CALLFB") and op.c == 1 then return false end
 			end
 		end
@@ -2747,7 +2848,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if deferrable and not (activeLoop and activeLoop.carried[r]) and not (reg[r] and (reg[r].joined or reg[r].captured)) then
 				local fromIdx = nextIdxOverride and (nextIdxOverride - 1) or (atPc and pcToIdx[atPc])
 				local foundIdx = fromIdx and findNextConsumer(fromIdx, r)
-				if foundIdx and isBranchy(ins[foundIdx].name) then foundIdx = nil end
+				if foundIdx and BRANCHY[ins[foundIdx].name] then foundIdx = nil end
 				if foundIdx then
 					reg[r] = { text = text, pure = true, emitted = false }
 					declared[r] = false
@@ -2998,7 +3099,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			local dest = store.name == "SETLIST" and store.a or store.b
 			for j = pcToIdx[pc] + 1, math.min(n, pcToIdx[pc] + 32) do
 				local nextOp = ins[j]
-				if writes(nextOp, r) or isBranchy(nextOp.name) or isLeader[nextOp.pc]
+				if writes(nextOp, r) or BRANCHY[nextOp.name] or isLeader[nextOp.pc]
 					or nextOp.name == "CAPTURE" or writes(nextOp, dest) then break end
 				if readsRegister(nextOp, dest) then
 					if nextOp.name == "MOVE" or nextOp.name == "RETURN" or nextOp.name == "CALL" or nextOp.name == "CALLFB" then
@@ -3010,14 +3111,14 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			end
 			local stable = true
 			for j = pcToIdx[pc] + 1, n do
-				if j > pcToIdx[pc] + 1 and (isLeader[ins[j].pc] or (isBranchy(ins[j].name) and not bcread.FASTCALLC[ins[j].name])) then break end
+				if j > pcToIdx[pc] + 1 and (isLeader[ins[j].pc] or (BRANCHY[ins[j].name] and not bcread.FASTCALLC[ins[j].name])) then break end
 				if writes(ins[j], r) or (ins[j].name == "CAPTURE" and ins[j].a == 1 and ins[j].b == r) then
 					stable = false
 					break
 				end
 			end
 			if stable then return text end
-			if not declaredLv[r] and pcToIdx[pc] and not liveFrom(pcToIdx[pc] + 1, r) and not isCounterReg[r] and not reg[r].joined and not ins[pcToIdx[pc]].name:match("^FOR") then
+			if not declaredLv[r] and pcToIdx[pc] and not liveFrom(pcToIdx[pc] + 1, r) and not isCounterReg[r] and not reg[r].joined and not IS_FOR[ins[pcToIdx[pc]].name] then
 				local nextOp = ins[pcToIdx[pc] + 1]
 				if nextOp and writes(nextOp, r) and not isLeader[nextOp.pc] then
 					reg[r], declared[r], declaredLv[r] = nil, nil, nil
@@ -3101,7 +3202,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					if field and isIdent(field.value) then hint = field.value end
 					break
 				end
-				if writes(op, dest) or isBranchy(op.name) or op.name == "RETURN" then break end
+				if writes(op, dest) or BRANCHY[op.name] or op.name == "RETURN" then break end
 			end
 		end
 		local useModuleName = not isIdent(hint) and exportPc == atPc and dest == exportReg
@@ -3201,7 +3302,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local op = ins[j]
 				if readsRegister(op, r) then return false end
 				if writes(op, r) then return true end
-				if isBranchy(op.name) or op.name == "RETURN" then return op.name == "RETURN" end
+				if BRANCHY[op.name] or op.name == "RETURN" then return op.name == "RETURN" end
 			end
 			return false
 		end
@@ -3217,8 +3318,8 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				if t and order[t] then
 					for k = order[op] + 1, order[t] - 1 do
 						local mid = ins[k]
-						if (mid.name == "LOADB" and mid.c ~= 0) or (isBranchy(mid.name) and mid.name ~= op.name)
-							or ((mid.name == "CALL" or mid.name == "CALLFB") and mid.c == 1) or mid.name:match("^SET") then t = nil break end
+						if (mid.name == "LOADB" and mid.c ~= 0) or (BRANCHY[mid.name] and mid.name ~= op.name)
+							or ((mid.name == "CALL" or mid.name == "CALLFB") and mid.c == 1) or IS_SET[mid.name] then t = nil break end
 					end
 				end
 				while t and t.name == op.name and t.a == op.a and t ~= op and seen < 8 and order[t]
@@ -3438,8 +3539,8 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				if ok then
 					for b = fromIdx, bodyEnd do
 						local bo = ins[b]
-						if bo.name:match("^CALL") or bo.name:match("^NAMECALL") or bo.name:match("^SET") then ok = false break end
-						if (op.name == "MOVE" or op.name:match("^GETTABLE")) and op.b ~= op.a and writes(bo, op.b) and b > fromIdx then ok = false break end
+						if IS_CALL[bo.name] or IS_NAMECALL[bo.name] or IS_SET[bo.name] then ok = false break end
+						if (op.name == "MOVE" or IS_GETTABLE[op.name]) and op.b ~= op.a and writes(bo, op.b) and b > fromIdx then ok = false break end
 					end
 				end
 				if ok and op.b == op.a then ok = false end
@@ -3464,7 +3565,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 	local function declareTail(w, tail)
 		for _, j in ipairs(tail) do
 			local op = ins[j]
-			if not (op.name:match("^LOAD")) then
+			if not (IS_LOAD[op.name]) then
 				emitStraight(w, j, j)
 				flush(w, op.a, op.pc)
 				if reg[op.a] then reg[op.a].joined = true end
@@ -3555,7 +3656,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		for j = index + 1, final - 1 do
 			local use = ins[j]
 			local name = use.name
-			if not seen and readsRegister(use, r) then seen = true end
+			if j == firstRead then seen = true end
 			local written = r >= writeLow[j] and r <= writeHigh[j]
 			if seen and not written and live[j + 1] then
 				local call = name == "CALL" or name == "CALLFB"
@@ -3634,7 +3735,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if exportReg and reg[exportReg] and reg[exportReg].exportName and not reg[exportReg].emitted
 				and not (fieldValue and ins[idx + 1].b == exportReg)
 				and (name == "CALL" or name == "CALLFB" or name == "SETGLOBAL" or name == "SETUPVAL"
-					or name == "SETTABLE" or isBranchy(name)) then
+					or name == "SETTABLE" or BRANCHY[name]) then
 				flush(w, exportReg, pc)
 			end
 			if name == "CALL" or name == "CALLFB" or name == "SETGLOBAL" or name == "SETUPVAL"
@@ -3679,8 +3780,8 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					for j = idx + 1, n do
 						local op = ins[j]
 						if readsRegister(op, i.a) or (op.name == "CAPTURE" and op.a ~= 2 and op.b == i.a) then uses += 1 end
-						if (op.name:match("^SETTABLE") and op.b == i.a) or op.name == "NAMECALL" then uses += 1 end
-						if uses > 1 or (writes(op, i.a) and not isBranchy(op.name)) then break end
+						if (IS_SETTABLE[op.name] and op.b == i.a) or op.name == "NAMECALL" then uses += 1 end
+						if uses > 1 or (writes(op, i.a) and not BRANCHY[op.name]) then break end
 					end
 					if uses > 1 then flush(w, i.a, pc) end
 				elseif moved and not moved.emitted and moved.pure and not moved.tablelit and not moved.home and not moved.inlineField
@@ -3725,19 +3826,14 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local ke = reg[i.c]
 				if ke and not ke.emitted and not declared[i.c] and i.c ~= i.a and i.c ~= i.b and type(ke.text) == "string"
 					and ke.text:match('^"') then
-					for _, k in ipairs(proto.k) do
-						if type(k.value) == "string" and ke.text == quote(k.value) then key = k.value break end
-					end
+					key = quotedConstants(proto)[ke.text]
 				end
 				local pending = reg[i.b]
 				if key and not liveFrom(idx + 1, i.c) then
 					get(i.c, pc)
 					local dupKey = false
 					if pending and pending.tablelit and not pending.emitted then
-						local prefix = fieldName(key) .. " = "
-						for _, f in ipairs(pending.fields) do
-							if f:sub(1, #prefix) == prefix then dupKey = true break end
-						end
+						dupKey = hasField(pending.fields, fieldName(key))
 					end
 					if pending and pending.tablelit and not pending.emitted and i.a ~= i.b and not dupKey then
 						local hot = hotValue(i.a)
@@ -3768,10 +3864,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local pending = reg[tableReg]
 				local dupKey = false
 				if pending and pending.tablelit and not pending.emitted and pending.fields then
-					local prefix = fieldName(key) .. " = "
-					for _, f in ipairs(pending.fields) do
-						if f:sub(1, #prefix) == prefix then dupKey = true break end
-					end
+					dupKey = hasField(pending.fields, fieldName(key))
 				end
 				if pending and pending.tablelit and not pending.emitted and i.a ~= tableReg and not dupKey then
 					local field = fieldName(key)
@@ -3882,7 +3975,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				end
 
 				local nextOp = ins[idx + 1]
-				if i.c == 4 and nextOp and nextOp.a == funcReg and nextOp.name:match("^FORGPREP") and not isLeader[nextOp.pc] then
+				if i.c == 4 and nextOp and nextOp.a == funcReg and IS_GPREP[nextOp.name] and not isLeader[nextOp.pc] then
 					local prior = heldBefore and heldBefore.joined and heldBefore or nil
 					setPureEmitted(funcReg, callText, {iterator = callText, prior = prior})
 					setPureEmitted(funcReg + 1, "nil")
@@ -3915,7 +4008,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					multretFrom = i.a
 				elseif i.b == 1 then
 
-				elseif i.b == 4 and ins[pcToIdx[pc] + 1] and ins[pcToIdx[pc] + 1].name:match("^FORGPREP") and ins[pcToIdx[pc] + 1].a == i.a then
+				elseif i.b == 4 and ins[pcToIdx[pc] + 1] and IS_GPREP[ins[pcToIdx[pc] + 1].name] and ins[pcToIdx[pc] + 1].a == i.a then
 					local prior = declared[i.a] and reg[i.a] and reg[i.a].joined and reg[i.a] or nil
 					setPureEmitted(i.a, "...", {iterator = "...", prior = prior})
 				else
@@ -4056,7 +4149,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 
 			elseif ARITH[name] then
 				local op = ARITH[name]
-				if name:match("K$") then
+				if ENDS_K[name] then
 					if name == "SUBRK" or name == "DIVRK" then
 						local once = not operandsPure(i.c)
 						set(w, i.a, ("(%s %s %s)"):format(constText(proto, i.b), op, get(i.c, pc)), true, pc)
@@ -4111,7 +4204,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				set(w, i.a, ("(#%s)"):format(get(i.b, pc)), true, pc)
 				markOnce(w, i.a, once, pc)
 
-			elseif isBranchy(name) then
+			elseif BRANCHY[name] then
 				local target = jumpTarget(pc, name == "JUMPX" and i.e or i.d)
 				local dest = pcToIdx[target]
 				local conditional = isTest(i)
@@ -4240,7 +4333,6 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			elseif CMP_JUMP[name] then
 				local op = CMP_JUMP[name]
 				if negate then
-					local NEG = { ["=="] = "~=", ["~="] = "==", ["<"] = ">=", [">="] = "<", ["<="] = ">", [">"] = "<=" }
 					op = NEG[op]
 				end
 				local here = pcToIdx[pc]
@@ -4259,7 +4351,6 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				end
 				if ea and eb and i.a ~= i.aux then
 					if mirror then
-						local MIRROR = { ["<"] = ">", ["<="] = ">=", [">"] = "<", [">="] = "<=", ["=="] = "==", ["~="] = "~=" }
 						local rhs2 = get(i.aux, pc)
 						local lhs2 = get(i.a, pc)
 						return ("%s %s %s"):format(rhs2, MIRROR[op], lhs2)
@@ -4287,8 +4378,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		end
 
 		isTest = function(op)
-			return op and (op.name == "JUMPIF" or op.name == "JUMPIFNOT" or CMP_JUMP[op.name]
-				or op.name:match("^JUMPXEQ"))
+			return op and TESTS[op.name]
 		end
 
 		local shortCircuit
@@ -4302,7 +4392,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					local M = k
 					while M <= last and not isTest(ins[M]) do
 						local o = ins[M]
-						if isBranchy(o.name) or STATEMENT_OPS[o.name] or o.name == "RETURN" or o.name == "NEWCLOSURE" or o.name == "DUPCLOSURE"
+						if BRANCHY[o.name] or STATEMENT_OPS[o.name] or o.name == "RETURN" or o.name == "NEWCLOSURE" or o.name == "DUPCLOSURE"
 							or ((o.name == "CALL" or o.name == "CALLFB") and o.c ~= 2) or (M > k and isLeader[o.pc]) then
 							return nil
 						end
@@ -4330,7 +4420,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					if t then
 						if t <= k or t > last + 1 then return nil end
 						if t > maxT then maxT = t end
-					elseif isBranchy(op.name) or op.name == "RETURN" then
+					elseif BRANCHY[op.name] or op.name == "RETURN" then
 						return nil
 					end
 				end
@@ -4339,7 +4429,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 		end
 		local function emitPre(w, a, b)
 			for x = a, b do
-				if isBranchy(ins[x].name) and not bcread.FASTCALLC[ins[x].name] then
+				if BRANCHY[ins[x].name] and not bcread.FASTCALLC[ins[x].name] then
 					emitRegion(w, a, b)
 					return
 				end
@@ -4451,8 +4541,8 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 							for j = test.start, test.index - 1 do
 								local op = ins[j]
 								local r = op.a
-								if bcread.FASTCALLC[op.name] or op.name == "CAPTURE" or op.name:match("^SET") or op.name == "NOP" or op.name == "COVERAGE"
-									or (isBranchy(op.name) and not (op.name == "LOADB")) then continue end
+								if bcread.FASTCALLC[op.name] or op.name == "CAPTURE" or IS_SET[op.name] or op.name == "NOP" or op.name == "COVERAGE"
+									or (BRANCHY[op.name] and not (op.name == "LOADB")) then continue end
 								if (reg[r] and (reg[r].captured or reg[r].joined or (reg[r].tablelit and not reg[r].emitted and liveFrom(j, r))))
 									or findLocalVar(r, op.pc) or liveFrom(skip, r) or liveFrom(finish + 1, r) then
 									valid = false
@@ -4666,7 +4756,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					local left, right
 					if name == "SUBRK" or name == "DIVRK" then
 						left, right = function() return constText(proto,op.b) end, take(op.c)
-					elseif name:match("K$") then
+					elseif ENDS_K[name] then
 						left, right = take(op.b), function() return constText(proto,op.c) end
 					else
 						left, right = take(op.b), take(op.c)
@@ -4878,7 +4968,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if hi.name ~= "LOADB" or hi.a ~= dest or hi.c ~= 1 or lo.name ~= "LOADB" or lo.a ~= dest or lo.c ~= 0 then return nil end
 			if findIdx(jumpTarget(cmp.pc, cmp.d)) ~= last or hi.b == lo.b then return nil end
 			for j = first, last - 3 do
-				if isBranchy(ins[j].name) or (j > first and isLeader[ins[j].pc]) or writes(ins[j], dest) then return nil end
+				if BRANCHY[ins[j].name] or (j > first and isLeader[ins[j].pc]) or writes(ins[j], dest) then return nil end
 			end
 			local negate = hi.b == 0
 			local function body(w)
@@ -4990,7 +5080,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			local pure = base.pure
 			for j = fromIdx + 1, join - 1 do
 				local name = ins[j].name
-				if name == "CALL" or name == "CALLFB" or name == "NAMECALL" or name:match("^GETTABLE") or isTest(ins[j]) and not (ins[j].name == "JUMPIF" or ins[j].name == "JUMPIFNOT") then pure = false end
+				if name == "CALL" or name == "CALLFB" or name == "NAMECALL" or IS_GETTABLE[name] or isTest(ins[j]) and not (ins[j].name == "JUMPIF" or ins[j].name == "JUMPIFNOT") then pure = false end
 			end
 			return {kind = "andor", consume = join - fromIdx, render = function(w)
 				local saved = reg[dest]
@@ -5044,7 +5134,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					if t then
 						if t <= j then return nil end
 						if t > maxT then maxT = t end
-					elseif isBranchy(op.name) then
+					elseif BRANCHY[op.name] then
 						return nil
 					end
 				end
@@ -5134,9 +5224,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				return nd
 			end
 			local function copy(p)
-				local c = {}
-				for k, v in pairs(p) do c[k] = v end
-				return c
+				return table.clone(p)
 			end
 			local function take(p, slot, peek)
 				local nd = p[slot]
@@ -5144,8 +5232,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					if not peek then
 						p[slot] = nil
 					else
-						local used = {}
-						for k in pairs(p._used or {}) do used[k] = true end
+						local used = p._used and table.clone(p._used) or {}
 						used[nd.id] = true
 						p._used = used
 					end
@@ -5180,7 +5267,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 						if t then
 							if t <= k or t >= stop then return nil end
 							if t > maxT then maxT = t end
-						elseif isBranchy(op.name) or op.name == "RETURN" then
+						elseif BRANCHY[op.name] or op.name == "RETURN" then
 							return nil
 						end
 					end
@@ -5328,10 +5415,8 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					local key
 					if name == "SETTABLE" then
 						local kText = take(q, op.c).const
-						for _, k in ipairs(proto.k) do
-							if type(k.value) == "string" and quote(k.value) == kText then key = fieldName(k.value) break end
-						end
-						key = key or ("[" .. kText .. "]")
+						local known = quotedConstants(proto)[kText]
+						key = known and fieldName(known) or ("[" .. kText .. "]")
 					end
 					local value = grab(op.a)
 					if name == "SETTABLEKS" then
@@ -5387,7 +5472,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					local left, right
 					if name == "SUBRK" or name == "DIVRK" then
 						left, right = {fn = function() return constText(proto, op.b) end}, grab(op.c)
-					elseif name:match("K$") then
+					elseif ENDS_K[name] then
 						left, right = grab(op.b), {fn = function() return constText(proto, op.c) end}
 					else
 						left, right = grab(op.b), grab(op.c)
@@ -5456,9 +5541,8 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					end
 				end
 				table.sort(slots)
-				local key = {j}
-				for _, slot in ipairs(slots) do key[#key + 1] = slot .. "=" .. live[slot].id end
-				key = table.concat(key, ",")
+				local key = j
+				for _, slot in ipairs(slots) do key ..= "," .. slot .. "=" .. live[slot].id end
 				local hit = cx.memo[key]
 				if hit ~= nil then return hit or nil end
 				cx.memo[key] = false
@@ -5472,8 +5556,6 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if not ok or not tree or tree.kind ~= "if" then tree = nil end
 			if not tree and (structural or preset) then return nil end
 
-			local NEG = {["=="] = "~=", ["~="] = "==", ["<"] = ">=", [">="] = "<", ["<="] = ">", [">"] = "<="}
-			local MIRROR = {["<"] = ">", ["<="] = ">=", [">"] = "<", [">="] = "<=", ["=="] = "==", ["~="] = "~="}
 			local function wrapUnary(t)
 				if t:match("^[%w_%.]+$") or t:match("^[%w_%.:]+%b()$") then return t end
 				return "(" .. t .. ")"
@@ -5752,7 +5834,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 						for k = fromIdx, S - 1 do
 							local t = branchDest(ins[k])
 							if t and not (t == S or t == J or (t > k and t < S)) then okS = false break end
-							if not t and isBranchy(ins[k].name) and not bcread.FASTCALLC[ins[k].name] then okS = false break end
+							if not t and BRANCHY[ins[k].name] and not bcread.FASTCALLC[ins[k].name] then okS = false break end
 						end
 						if okS then
 							budget = 0
@@ -5839,7 +5921,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local o = ins[j]
 				if isTest(o) then sawTest = true end
 				if o.name == "LOADB" and o.a == op.a and o.c ~= 0 then sawPair = true break end
-				if o.name == "RETURN" or o.name == "JUMPBACK" or o.name:match("^FOR") then return false end
+				if o.name == "RETURN" or o.name == "JUMPBACK" or IS_FOR[o.name] then return false end
 			end
 			return sawTest and sawPair
 		end
@@ -5978,7 +6060,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			local copyElse = veHere and elseStartIdx == ve.target and thenStart <= toIdx
 			if copyElse then
 				for j = thenStart, toIdx do
-					local t = bcread.JUMPD[ins[j].name] and ins[j].name ~= "JUMPBACK" and not ins[j].name:match("^FOR")
+					local t = bcread.JUMPD[ins[j].name] and ins[j].name ~= "JUMPBACK" and not IS_FOR[ins[j].name]
 						and mapTarget(findIdx(jumpTarget(ins[j].pc, ins[j].d)))
 					if t and (t < fromIdx or t > toIdx + 1) and t ~= ve.target then copyElse = false break end
 				end
@@ -6023,7 +6105,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				if activeLoop and elseExitIdx and elseExitIdx > toIdx then
 					for j = thenStart, thenEnd - 1 do
 						local op = ins[j]
-						if bcread.JUMPD[op.name] and op.name ~= "JUMPBACK" and not op.name:match("^FOR") and mapTarget(findIdx(jumpTarget(op.pc, op.d))) == elseStartIdx then
+						if bcread.JUMPD[op.name] and op.name ~= "JUMPBACK" and not IS_FOR[op.name] and mapTarget(findIdx(jumpTarget(op.pc, op.d))) == elseStartIdx then
 							reachesElse = true
 							break
 						end
@@ -6071,7 +6153,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 						local pure = true
 						for j = fromIdx, afterIdx - 1 do
 							local opName = ins[j].name
-							if opName == "CALL" or opName == "CALLFB" or opName == "NAMECALL" or opName:match("^GETTABLE") then pure = false end
+							if opName == "CALL" or opName == "CALLFB" or opName == "NAMECALL" or IS_GETTABLE[opName] then pure = false end
 						end
 						return {kind = "select", consume = afterIdx - fromIdx, render = function(w)
 							flushAll(w, i.pc, i, stableKeep(fromIdx, afterIdx - 1, nil, true))
@@ -6105,7 +6187,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 			if hasElse and not copyElse then
 				for j = thenStart, thenEnd do
 					local op = ins[j]
-					if bcread.JUMPD[op.name] and op.name ~= "JUMPBACK" and not op.name:match("^FOR")
+					if bcread.JUMPD[op.name] and op.name ~= "JUMPBACK" and not IS_FOR[op.name]
 						and mapTarget(findIdx(jumpTarget(op.pc, op.d))) == elseStartIdx then
 						reachesElse = true
 						break
@@ -6132,8 +6214,8 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					local mutates, hasCall = false, false
 					for j = fromIdx, regionEnd do
 						local name = ins[j].name
-						if name == "SETUPVAL" or name == "SETGLOBAL" or name == "CAPTURE" then mutates = true end
-						if name == "CALL" or name == "CALLFB" or name:match("^SET") then hasCall = true end
+						if name == "SETUPVAL" or name == "SETGLOBAL" or name == "CAPTURE" then mutates = true break end
+						if not hasCall and (name == "CALL" or name == "CALLFB" or IS_SET[name]) then hasCall = true end
 					end
 					if not mutates then
 						for r = 0, proto.maxstacksize - 1 do
@@ -6321,7 +6403,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local prep = body and ins[body - 1]
 				if prep and prep.a == op.a and body <= j then
 					if (op.name == "FORNLOOP" and prep.name == "FORNPREP")
-						or (op.name == "FORGLOOP" and prep.name:match("^FORGPREP")) then
+						or (op.name == "FORGLOOP" and IS_GPREP[prep.name]) then
 						loopEnds[body - 1] = j
 					end
 				end
@@ -6628,7 +6710,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 						end
 					end
 					break
-				elseif isBranchy(name) then
+				elseif BRANCHY[name] then
 					break
 				end
 			end
@@ -6824,7 +6906,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 							if writes(ins[j], r) then
 								local k = j + 1
 								while k < t.X and not isLeader[ins[k].pc] and not writes(ins[k], r) and not readsRegister(ins[k], r)
-									and ins[k].name ~= "JUMP" and not isBranchy(ins[k].name) do
+									and ins[k].name ~= "JUMP" and not BRANCHY[ins[k].name] do
 									k += 1
 								end
 								local jumpOp = ins[k]
@@ -6871,7 +6953,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local hoist = ins[idx].name ~= "RETURN" and (not matched or idx + matched.consume > (tailJoins and 0 or 0)) and tailHoist(idx, toIdx)
 				if hoist and matched and idx + matched.consume <= hoist.minJump then hoist = nil end
 				if hoist and matched and idx + matched.consume >= hoist.T then hoist = nil end
-				if hoist and not matched and idx < hoist.minJump and not isBranchy(ins[idx].name) then hoist = nil end
+				if hoist and not matched and idx < hoist.minJump and not BRANCHY[ins[idx].name] then hoist = nil end
 				if hoist then
 					hoist.done = true
 					local list = {}
@@ -6888,9 +6970,9 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 					idx += matched.consume
 				else
 					local straightEnd = idx
-					while not isBranchy(ins[idx].name) and straightEnd < toIdx do
+					while not BRANCHY[ins[idx].name] and straightEnd < toIdx do
 						local nextI = ins[straightEnd + 1]
-						if isLeader[nextI.pc] or isBranchy(nextI.name) or ins[straightEnd].name == "RETURN" or presetShape(straightEnd + 1) then
+						if isLeader[nextI.pc] or BRANCHY[nextI.name] or ins[straightEnd].name == "RETURN" or presetShape(straightEnd + 1) then
 							break
 						end
 						straightEnd += 1
@@ -6996,13 +7078,13 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				called = true
 			elseif nm == "LENGTH" and alias[op.b] then
 				iterated = true
-			elseif nm:match("^FORGPREP") and alias[op.a] then
+			elseif IS_GPREP[nm] and alias[op.a] then
 				iterated = true
 			elseif (nm == "GETTABLE" or nm == "SETTABLE") and alias[op.c] then
 				keyed = true
 			elseif (nm == "JUMPIF" or nm == "JUMPIFNOT") and alias[op.a] then
 				tested = true
-			elseif ARITH[nm] and ((nm ~= "SUBRK" and nm ~= "DIVRK" and alias[op.b]) or (not nm:match("K$") and alias[op.c])) then
+			elseif ARITH[nm] and ((nm ~= "SUBRK" and nm ~= "DIVRK" and alias[op.b]) or (not ENDS_K[nm] and alias[op.c])) then
 				numeric = true
 			elseif (nm == "GETTABLE" or nm == "SETTABLE") and alias[op.b] then
 				lookup = true
@@ -7100,7 +7182,7 @@ local function decompileProtoOnce(proto, protoIndex, allProtos, rootIndex, anon,
 				local hint = entry and parameterHints[entry.value]
 				if hint then return hint end
 			end
-			if isBranchy(op.name) or op.name == "RETURN" or (WRITES_A[op.name] and op.a == r)
+			if BRANCHY[op.name] or op.name == "RETURN" or (WRITES_A[op.name] and op.a == r)
 				or ((op.name == "CALL" or op.name == "CALLFB") and op.a <= r) then break end
 		end
 		return "Value"
@@ -7315,6 +7397,7 @@ end
 
 function M.decompile(root, allProtos, version, moduleName)
 	tailPlan, tailCandidates, tailSettled, tailMarked, tailLimit = {}, {}, {}, {}, {}
+	prepared = {}
 	identCache, kindCache = {}, {}
 	NameBases, AnonymousNames, RealNames = {}, {}, {}
 	journal, retrying, childMemo = nil, 0, {}
@@ -7734,8 +7817,8 @@ do
 			if not b then break end
 			local to, kind, text
 			if b >= 97 and b <= 122 or b >= 65 and b <= 90 or b == 95 then
-				_, to = string.find(source, "^[%w_]+", from)
-				text = string.sub(source, from, to)
+				text = string.match(source, "^[%w_]+", from)
+				to = from + #text - 1
 				kind = KEYWORDS[text] and "keyword" or "name"
 			elseif SINGLE[b] then
 				to, kind, text = from, "op", SINGLE[b]
@@ -7774,8 +7857,11 @@ do
 				_, to = string.find(source, "]" .. level .. "]", from, true)
 				kind = "string"
 			else
-				local three = string.sub(source, from, from + 2)
-				if three == "..." or three == "//=" or three == "..=" then
+				local second = string.byte(source, from + 1)
+				local three = (second == 61 or second == 46 or second == 47 or second == 58 or second == 62) and string.sub(source, from, from + 2)
+				if not three then
+					to = from
+				elseif three == "..." or three == "//=" or three == "..=" then
 					to = from + 2
 				elseif PAIRS[string.sub(three, 1, 2)] then
 					to = from + 1
@@ -8727,7 +8813,7 @@ do
 	Tidy = function(source)
 		for _ = 1, 40 do
 			local worked, text, count = pcall(tidyRound, source)
-			if not worked or count == 0 then break end
+			if not worked or count == 0 or text == source then break end
 			source = text
 		end
 		return source
@@ -9766,10 +9852,22 @@ do
 			local base = binding.chosen
 			if KEYWORDS[base] then base = base .. "Value" end
 			local candidate, count = base, 1
+			local suffix = base:match("%d$") and "_" or ""
+			if base ~= "_" then
+				local s = binding.scope
+				while s do
+					local reached = s.reached and s.reached[base]
+					if reached and reached > count then count = reached end
+					s = s.parent
+				end
+				if count > 1 then candidate = base .. suffix .. count end
+			end
 			while base ~= "_" and (taken(candidate) or free[candidate] or reserved[candidate]) do
 				count += 1
-				candidate = base .. (base:match("%d$") and "_" or "") .. count
+				candidate = base .. suffix .. count
 			end
+			binding.scope.reached = binding.scope.reached or {}
+			binding.scope.reached[base] = count
 			binding.scope.final = binding.scope.final or {}
 			binding.scope.final[candidate] = true
 			binding.final = candidate
@@ -9959,7 +10057,7 @@ local function safeDecompile(bytecode, moduleName)
 	return source, status
 end
 
-print("Version : 1.8.0")
+print("Version : 1.9.0")
 return setmetatable({decompile = safeDecompile}, {
 	__call = function(_, ...) return safeDecompile(...) end,
 })
