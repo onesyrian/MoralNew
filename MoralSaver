@@ -747,7 +747,7 @@ local PropertyTypes = {
 	string = { Reads = "string", Cached = true, Encode = function(Value, Session) return "string", EscapeText(Session:HideIdentity(Value)) end },
 	ProtectedString = { Reads = "string", Encode = function(Value) return "ProtectedString", EscapeText(Value) end },
 	BinaryString = { Reads = "string", Encode = function(Value) return "BinaryString", Value == "" and "" or ToBase64(Value) end },
-	SharedString = { Reads = "string", Encode = function(Value, Session) return "SharedString", Session:ShareText(Value) end },
+	SharedString = { Reads = "string", Encode = function(Value, Session) return "SharedString", Session:ShareText(Value).Key end },
 	ContentId = { Reads = "string", Cached = true, Encode = function(Value) return "Content", Value == "" and NO_CONTENT or "<url>" .. EscapeText(Value) .. "</url>" end },
 	Vector2 = { Reads = "Vector2", Encode = function(Value) return "Vector2", Xml.Axes(Xml.Float, Value.X, Value.Y) end },
 	Vector2int16 = { Reads = "Vector2int16", Encode = function(Value) return "Vector2int16", Xml.Axes(Xml.Integer, Value.X, Value.Y) end },
@@ -861,6 +861,360 @@ local PropertyTypes = {
 	},
 }
 
+local NO_VALUE = newproxy(false)
+local PAUSE_INTERVAL = 8192
+local HASH_BITS = 14
+local TWO_TO_32 = 2 ^ 32
+local LARGEST_INT64 = 2 ^ 63 - 1024
+
+local FloatScratch = buffer.create(4)
+
+local function FloatBits(Value)
+	buffer.writef32(FloatScratch, 0, Value)
+	return bit32.lrotate(buffer.readu32(FloatScratch, 0), 1)
+end
+
+local function IntegerBits(Value)
+	if Value - Value ~= 0 then return 0 end
+	Value = math.clamp(Value // 1, -2147483648, 2147483647)
+	return Value >= 0 and Value * 2 or -Value * 2 - 1
+end
+
+local function UnsignedBits(Value)
+	return Value // 1 % TWO_TO_32
+end
+
+function ByteWriter:Interleave(Values, Count, ToBits, Pause)
+	local Start = self:Advance(Count * 4)
+	local Data = self.Data
+	local Second, Third, Fourth = Start + Count, Start + Count * 2, Start + Count * 3
+	for Position = 1, Count do
+		local Bits = ToBits(Values[Position])
+		if Bits ~= 0 then
+			local Offset = Position - 1
+			buffer.writeu8(Data, Start + Offset, bit32.rshift(Bits, 24))
+			buffer.writeu8(Data, Second + Offset, bit32.extract(Bits, 16, 8))
+			buffer.writeu8(Data, Third + Offset, bit32.extract(Bits, 8, 8))
+			buffer.writeu8(Data, Fourth + Offset, bit32.band(Bits, 255))
+		end
+		if Position % PAUSE_INTERVAL == 0 then Pause() end
+	end
+end
+
+function ByteWriter:References(Values, Count, Pause)
+	local Previous = 0
+	self:Interleave(Values, Count, function(Value)
+		local Difference = Value - Previous
+		Previous = Value
+		return IntegerBits(Difference)
+	end, Pause)
+end
+
+local function PickFields(Values, Count, FieldCount, Read, Pause)
+	local Fields = {}
+	for Field = 1, FieldCount do Fields[Field] = table.create(Count) end
+	for Position = 1, Count do
+		local First, Second, Third, Fourth = Read(Values[Position])
+		Fields[1][Position], Fields[2][Position] = First, Second
+		if FieldCount > 2 then Fields[3][Position] = Third end
+		if FieldCount > 3 then Fields[4][Position] = Fourth end
+		if Position % PAUSE_INTERVAL == 0 then Pause() end
+	end
+	return Fields
+end
+
+local function EachValue(Write)
+	return function(Writer, Values, Count, Pause)
+		for Position = 1, Count do
+			Write(Writer, Values[Position])
+			if Position % PAUSE_INTERVAL == 0 then Pause() end
+		end
+	end
+end
+
+local function Interleaved(ToBits)
+	return function(Writer, Values, Count, Pause) Writer:Interleave(Values, Count, ToBits, Pause) end
+end
+
+local function InterleavedFields(FieldBits, Read)
+	return function(Writer, Values, Count, Pause)
+		for Field, Column in ipairs(PickFields(Values, Count, #FieldBits, Read, Pause)) do Writer:Interleave(Column, Count, FieldBits[Field], Pause) end
+	end
+end
+
+local function PackFlags(Value, Names)
+	local Total = 0
+	for Position, Name in ipairs(Names) do
+		if Value[Name] then Total += 2 ^ (Position - 1) end
+	end
+	return Total
+end
+
+local function ReadXYZ(Value)
+	return Value.X, Value.Y, Value.Z
+end
+
+local function WriteCFrames(Writer, Values, Count, Pause)
+	local Positions = PickFields(Values, Count, 3, function(Value)
+		if Value == NO_VALUE then
+			Writer:Byte(2)
+			return 0, 0, 0
+		end
+		local X, Y, Z, R00, R01, R02, R10, R11, R12, R20, R21, R22 = Value:GetComponents()
+		if R00 == 1 and R11 == 1 and R22 == 1 and R01 == 0 and R02 == 0 and R10 == 0 and R12 == 0 and R20 == 0 and R21 == 0 then
+			Writer:Byte(2)
+		else
+			Writer:Byte(0)
+			Writer:Floats(R00, R01, R02, R10, R11, R12, R20, R21, R22)
+		end
+		return X, Y, Z
+	end, Pause)
+	for Field = 1, 3 do Writer:Interleave(Positions[Field], Count, FloatBits, Pause) end
+end
+
+local BLANK_AXES = { X = 0, Y = 0, Z = 0 }
+local BLANK_SCALED = { Scale = 0, Offset = 0 }
+local BLANK_COLOR = { R = 0, G = 0, B = 0 }
+local FLOAT_FIELDS = { FloatBits, FloatBits, FloatBits, FloatBits }
+
+local BinaryString = {
+	Id = 0x01,
+	Blank = "",
+	Write = EachValue(function(Writer, Value) Writer:Text(Value) end),
+}
+local BinaryEnum = {
+	Id = 0x12,
+	Blank = 0,
+	Prepare = function(Value) return typeof(Value) == "EnumItem" and Value.Value or Value end,
+	Write = Interleaved(UnsignedBits),
+}
+local BinaryReference = {
+	Id = 0x13,
+	Blank = NO_VALUE,
+	Write = function(Writer, Values, Count, Pause, Session, Property)
+		local Numbers = table.create(Count)
+		for Position = 1, Count do Numbers[Position] = Session:ReferenceNumber(Values[Position], Property) end
+		Writer:References(Numbers, Count, Pause)
+	end,
+}
+
+local BinaryTypes = {
+	ProtectedString = BinaryString,
+	BinaryString = BinaryString,
+	ContentId = BinaryString,
+	string = { Id = 0x01, Blank = "", Write = BinaryString.Write, Prepare = function(Value, Session) return Session:HideIdentity(Value) end },
+	bool = { Id = 0x02, Blank = false, Write = EachValue(function(Writer, Value) Writer:Byte(Value and 1 or 0) end) },
+	int = { Id = 0x03, Blank = 0, Write = Interleaved(IntegerBits) },
+	float = { Id = 0x04, Blank = 0, Write = Interleaved(FloatBits) },
+	double = { Id = 0x05, Blank = 0, Write = EachValue(function(Writer, Value) Writer:Double(Value) end) },
+	UDim = { Id = 0x06, Blank = BLANK_SCALED, Write = InterleavedFields({ FloatBits, IntegerBits }, function(Value) return Value.Scale, Value.Offset end) },
+	UDim2 = {
+		Id = 0x07,
+		Blank = { X = BLANK_SCALED, Y = BLANK_SCALED },
+		Write = InterleavedFields({ FloatBits, FloatBits, IntegerBits, IntegerBits }, function(Value) return Value.X.Scale, Value.Y.Scale, Value.X.Offset, Value.Y.Offset end),
+	},
+	Ray = {
+		Id = 0x08,
+		Blank = { Origin = BLANK_AXES, Direction = BLANK_AXES },
+		Write = EachValue(function(Writer, Value)
+			Writer:Floats(ReadXYZ(Value.Origin))
+			Writer:Floats(ReadXYZ(Value.Direction))
+		end),
+	},
+	Faces = { Id = 0x09, Blank = {}, Write = EachValue(function(Writer, Value) Writer:Byte(PackFlags(Value, FACE_NAMES)) end) },
+	Axes = { Id = 0x0A, Blank = {}, Write = EachValue(function(Writer, Value) Writer:Byte(PackFlags(Value, AXIS_NAMES)) end) },
+	BrickColor = { Id = 0x0B, Blank = 194, Prepare = function(Value) return Value.Number end, Write = Interleaved(UnsignedBits) },
+	Color3 = { Id = 0x0C, Blank = BLANK_COLOR, Write = InterleavedFields({ FloatBits, FloatBits, FloatBits }, function(Value) return Value.R, Value.G, Value.B end) },
+	Vector2 = { Id = 0x0D, Blank = BLANK_AXES, Write = InterleavedFields({ FloatBits, FloatBits }, function(Value) return Value.X, Value.Y end) },
+	Vector3 = { Id = 0x0E, Blank = BLANK_AXES, Write = InterleavedFields({ FloatBits, FloatBits, FloatBits }, ReadXYZ) },
+	CFrame = { Id = 0x10, Blank = NO_VALUE, Write = WriteCFrames },
+	Vector3int16 = {
+		Id = 0x14,
+		Blank = BLANK_AXES,
+		Write = EachValue(function(Writer, Value)
+			Writer:Short(Value.X % 65536)
+			Writer:Short(Value.Y % 65536)
+			Writer:Short(Value.Z % 65536)
+		end),
+	},
+	NumberSequence = {
+		Id = 0x15,
+		Blank = { Keypoints = { { Time = 0, Value = 0, Envelope = 0 }, { Time = 1, Value = 0, Envelope = 0 } } },
+		Write = EachValue(function(Writer, Value)
+			local Keypoints = Value.Keypoints
+			Writer:Unsigned(#Keypoints)
+			for _, Keypoint in ipairs(Keypoints) do Writer:Floats(Keypoint.Time, Keypoint.Value, Keypoint.Envelope) end
+		end),
+	},
+	ColorSequence = {
+		Id = 0x16,
+		Blank = { Keypoints = { { Time = 0, Value = BLANK_COLOR }, { Time = 1, Value = BLANK_COLOR } } },
+		Write = EachValue(function(Writer, Value)
+			local Keypoints = Value.Keypoints
+			Writer:Unsigned(#Keypoints)
+			for _, Keypoint in ipairs(Keypoints) do
+				local Color = Keypoint.Value
+				Writer:Floats(Keypoint.Time, Color.R, Color.G, Color.B, 0)
+			end
+		end),
+	},
+	NumberRange = { Id = 0x17, Blank = { Min = 0, Max = 0 }, Write = EachValue(function(Writer, Value) Writer:Floats(Value.Min, Value.Max) end) },
+	Rect = { Id = 0x18, Blank = { Min = BLANK_AXES, Max = BLANK_AXES }, Write = InterleavedFields(FLOAT_FIELDS, function(Value) return Value.Min.X, Value.Min.Y, Value.Max.X, Value.Max.Y end) },
+	PhysicalProperties = {
+		Id = 0x19,
+		Blank = NO_VALUE,
+		Write = EachValue(function(Writer, Value)
+			if Value == NO_VALUE then
+				Writer:Byte(0)
+				return
+			end
+			local Success, Absorption = pcall(Utility.ReadMember, Value, "AcousticAbsorption")
+			local HasAbsorption = Success and type(Absorption) == "number"
+			Writer:Byte(HasAbsorption and 3 or 1)
+			Writer:Floats(Value.Density, Value.Friction, Value.Elasticity, Value.FrictionWeight, Value.ElasticityWeight)
+			if HasAbsorption then Writer:Floats(Absorption) end
+		end),
+	},
+	Color3uint8 = {
+		Id = 0x1A,
+		Blank = BLANK_COLOR,
+		Write = function(Writer, Values, Count, Pause)
+			for _, Channel in ipairs({ "R", "G", "B" }) do
+				for Position = 1, Count do
+					Writer:Byte(ColorByte(Values[Position][Channel]))
+					if Position % PAUSE_INTERVAL == 0 then Pause() end
+				end
+			end
+		end,
+	},
+	int64 = {
+		Id = 0x1B,
+		Blank = 0,
+		Write = function(Writer, Values, Count, Pause)
+			local Halves = PickFields(Values, Count, 2, function(Value)
+				if Value - Value ~= 0 then return 0, 0 end
+				Value = math.clamp(Value // 1, -LARGEST_INT64, LARGEST_INT64)
+				local Size = math.abs(Value)
+				local High, Low = Size // TWO_TO_32, Size % TWO_TO_32
+				High, Low = High * 2 + Low // 2147483648, Low * 2 % TWO_TO_32
+				if Value >= 0 then return High, Low end
+				if Low == 0 then return High - 1, TWO_TO_32 - 1 end
+				return High, Low - 1
+			end, Pause)
+			Writer:Interleave(Halves[1], Count, UnsignedBits, Pause)
+			Writer:Interleave(Halves[2], Count, UnsignedBits, Pause)
+		end,
+	},
+	SharedString = {
+		Id = 0x1C,
+		Blank = "",
+		Prepare = function(Value, Session) return Session:ShareText(Value).Index end,
+		Write = Interleaved(UnsignedBits),
+	},
+	OptionalCoordinateFrame = {
+		Id = 0x1E,
+		Blank = NO_VALUE,
+		Write = function(Writer, Values, Count, Pause)
+			Writer:Byte(0x10)
+			WriteCFrames(Writer, Values, Count, Pause)
+			Writer:Byte(0x02)
+			for Position = 1, Count do Writer:Byte(Values[Position] ~= NO_VALUE and 1 or 0) end
+		end,
+	},
+	Font = {
+		Id = 0x20,
+		Blank = { Family = "rbxasset://fonts/families/SourceSansPro.json" },
+		Write = EachValue(function(Writer, Value)
+			local HasWeight, Weight = pcall(Utility.ReadMember, Value, "Weight")
+			local HasStyle, Style = pcall(Utility.ReadMember, Value, "Style")
+			Writer:Text(Value.Family)
+			Writer:Short(HasWeight and Weight and Weight.Value or 400)
+			Writer:Byte(HasStyle and Style and Style.Value or 0)
+			Writer:Text("")
+		end),
+	},
+	Content = {
+		Id = 0x22,
+		Blank = NO_VALUE,
+		Prepare = function(Value)
+			local SourceType = Value.SourceType
+			if SourceType == Enum.ContentSourceType.None then return NO_VALUE end
+			if SourceType == Enum.ContentSourceType.Uri then return Value.Uri end
+			return nil
+		end,
+		Write = function(Writer, Values, Count, Pause)
+			local Uris = {}
+			for Position = 1, Count do
+				if Values[Position] ~= NO_VALUE then table.insert(Uris, Values[Position]) end
+			end
+			Writer:Interleave(Values, Count, function(Value) return Value == NO_VALUE and 0 or 2 end, Pause)
+			Writer:Unsigned(#Uris)
+			for _, Uri in ipairs(Uris) do Writer:Text(Uri) end
+			Writer:Unsigned(0)
+			Writer:Unsigned(0)
+		end,
+	},
+}
+
+local HashTable = buffer.create(2 ^ HASH_BITS * 4)
+
+local function Compress(Data, Length, Pause)
+	if Length < 32 then return nil end
+	local Output = buffer.create(Length + Length // 255 + 32)
+	local Written, Position, Anchor, Misses, NextPause = 0, 0, 0, 0, 65536
+	local SearchEnd, MatchLimit, HashShift = Length - 12, Length - 5, 32 - HASH_BITS
+	buffer.fill(HashTable, 0, 0)
+
+	local function WriteLength(Remaining)
+		while Remaining >= 255 do
+			buffer.writeu8(Output, Written, 255)
+			Written += 1
+			Remaining -= 255
+		end
+		buffer.writeu8(Output, Written, Remaining)
+		Written += 1
+	end
+
+	local function WriteLiterals(Count, MatchCode)
+		buffer.writeu8(Output, Written, math.min(Count, 15) * 16 + math.min(MatchCode, 15))
+		Written += 1
+		if Count >= 15 then WriteLength(Count - 15) end
+		buffer.copy(Output, Written, Data, Anchor, Count)
+		Written += Count
+	end
+
+	while Position < SearchEnd do
+		local Word = buffer.readu32(Data, Position)
+		local Slot = bit32.rshift(Word * 40503 % TWO_TO_32, HashShift) * 4
+		local Candidate = buffer.readu32(HashTable, Slot) - 1
+		buffer.writeu32(HashTable, Slot, Position + 1)
+
+		if Candidate >= 0 and Position - Candidate < 65536 and buffer.readu32(Data, Candidate) == Word then
+			local Distance, MatchEnd = Position - Candidate, Position + 4
+			while MatchEnd + 4 <= MatchLimit and buffer.readu32(Data, MatchEnd) == buffer.readu32(Data, MatchEnd - Distance) do MatchEnd += 4 end
+			while MatchEnd < MatchLimit and buffer.readu8(Data, MatchEnd) == buffer.readu8(Data, MatchEnd - Distance) do MatchEnd += 1 end
+
+			local MatchCode = MatchEnd - Position - 4
+			WriteLiterals(Position - Anchor, MatchCode)
+			buffer.writeu16(Output, Written, Distance)
+			Written += 2
+			if MatchCode >= 15 then WriteLength(MatchCode - 15) end
+			Position, Anchor, Misses = MatchEnd, MatchEnd, 0
+		else
+			Misses += 1
+			Position += 1 + Misses // 32
+		end
+
+		if Position >= NextPause then
+			NextPause = Position + 65536
+			Pause(true)
+		end
+	end
+
+	WriteLiterals(Length - Anchor, 0)
+	return Written < Length and buffer.readstring(Output, 0, Written) or nil
+end
+
 local function EncodeNothing()
 	return nil
 end
@@ -884,12 +1238,12 @@ local function PrepareProperty(Property)
 	local PropertyType = PropertyTypes[Property.Type] or {}
 	local KeepsLines = false
 	if Property.Category == "Class" then
-		Property.Encode, Property.Reads = EncodeReference, "Instance"
+		Property.Encode, Property.Reads, Property.BinaryType = EncodeReference, "Instance", BinaryReference
 	elseif Property.Category == "Enum" then
-		Property.Encode, Property.Reads = EncodeEnum, "EnumItem"
+		Property.Encode, Property.Reads, Property.BinaryType = EncodeEnum, "EnumItem", BinaryEnum
 		KeepsLines = true
 	else
-		Property.Encode, Property.Reads = PropertyType.Encode or EncodeNothing, PropertyType.Reads
+		Property.Encode, Property.Reads, Property.BinaryType = PropertyType.Encode or EncodeNothing, PropertyType.Reads, BinaryTypes[Property.Type]
 		KeepsLines = PropertyType.Cached == true and Property.Name ~= "Name"
 	end
 	if KeepsLines then Property.KnownLines, Property.KnownCount = {}, 0 end
@@ -1170,6 +1524,7 @@ end
 
 local DefaultSettings = {
 	FileName = false,
+	Format = "rbxl",
 	Folder = "",
 	AvoidOverwrite = true,
 	StreamWrite = "auto",
@@ -1329,7 +1684,7 @@ local PLAYER_CONTAINERS = { "PlayerGui", "PlayerScripts", "Backpack", "StarterGe
 local EVERY_PLAYER_PART = { PlayerGui = true, PlayerScripts = true, Backpack = true, StarterGear = true, Character = true, Other = true }
 
 local NIL_GROUPS = {
-	{ BaseClass = "Attachment", HolderClass = "Part", HolderName = "Nil Attachments", Properties = '<bool name="Anchored">true</bool><float name="Transparency">1</float>' },
+	{ BaseClass = "Attachment", HolderClass = "Part", HolderName = "Nil Attachments", Values = { { Type = "bool", Name = "Anchored", Value = true }, { Type = "float", Name = "Transparency", Value = 1 } } },
 	{ BaseClass = "Animator", HolderClass = "AnimationController", HolderName = "Nil Animators" },
 	{ BaseClass = "BaseWrap", HolderClass = "MeshPart", HolderName = "Nil Wraps" },
 }
@@ -1419,7 +1774,7 @@ function Session.New(Settings, Bar)
 		Plans = {},
 		Lines = {},
 		Warned = {},
-		SharedKeys = {},
+		SharedEntries = {},
 		SharedTexts = {},
 
 		SourceCache = {},
@@ -1522,13 +1877,14 @@ function Session:HideIdentity(Text)
 end
 
 function Session:ShareText(Text)
-	local Key = self.SharedKeys[Text]
-	if not Key then
-		Key = ToBase64(string.format("moral%011d", #self.SharedTexts + 1))
-		self.SharedKeys[Text] = Key
-		table.insert(self.SharedTexts, { Key = Key, Text = Text })
+	local Entry = self.SharedEntries[Text]
+	if not Entry then
+		local Index = #self.SharedTexts
+		Entry = { Key = ToBase64(string.format("moral%011d", Index + 1)), Text = Text, Index = Index }
+		self.SharedEntries[Text] = Entry
+		table.insert(self.SharedTexts, Entry)
 	end
-	return Key
+	return Entry
 end
 
 function Session:NewReference(Owner)
@@ -1538,8 +1894,10 @@ function Session:NewReference(Owner)
 	return Reference
 end
 
-function Session:NewHolder(ClassName, Name, Properties)
-	return { IsHolder = true, ClassName = ClassName, Name = Name, Properties = Properties, Reference = self:NewReference({}), Children = {} }
+function Session:NewHolder(ClassName, Name, ExtraValues)
+	local Values = { { Type = "string", Name = "Name", Value = Name } }
+	for _, Entry in ipairs(ExtraValues or {}) do table.insert(Values, Entry) end
+	return { IsHolder = true, ClassName = ClassName, Values = Values, Reference = self:NewReference({}), Children = {} }
 end
 
 function Session:SetUpReaders()
@@ -1821,7 +2179,7 @@ end
 
 function Session:PackPlayerProperties()
 	local Player = self.LocalPlayer
-	local Properties = ""
+	local Values = {}
 
 	local HasAttributes, Attributes = pcall(Player.GetAttributes, Player)
 	if HasAttributes and type(Attributes) == "table" then
@@ -1831,14 +2189,14 @@ function Session:PackPlayerProperties()
 			end
 		end
 		local Packed = PackAttributes(Attributes, "")
-		if Packed ~= "" then Properties ..= '<BinaryString name="AttributesSerialize">' .. ToBase64(Packed) .. "</BinaryString>" end
+		if Packed ~= "" then table.insert(Values, { Type = "BinaryString", Name = "AttributesSerialize", Value = Packed }) end
 	end
 
 	local HasTags, Tags = pcall(CollectionService.GetTags, CollectionService, Player)
 	if HasTags and type(Tags) == "table" and #Tags > 0 then
-		Properties ..= '<BinaryString name="Tags">' .. ToBase64(table.concat(Tags, "\0")) .. "</BinaryString>"
+		table.insert(Values, { Type = "BinaryString", Name = "Tags", Value = table.concat(Tags, "\0") })
 	end
-	return Properties ~= "" and Properties or nil
+	return Values
 end
 
 function Session:ScanLocalPlayer()
@@ -1894,7 +2252,7 @@ function Session:ScanNilInstances()
 		for _, Group in ipairs(NIL_GROUPS) do
 			if Object:IsA(Group.BaseClass) then
 				if not GroupHolders[Group] then
-					GroupHolders[Group] = self:NewHolder(Group.HolderClass, Group.HolderName, Group.Properties)
+					GroupHolders[Group] = self:NewHolder(Group.HolderClass, Group.HolderName, Group.Values)
 					table.insert(Holder.Children, GroupHolders[Group])
 				end
 				return GroupHolders[Group]
@@ -2053,7 +2411,7 @@ function Session:AddInfo()
 		"\tHidden properties: " .. Utility.YesNo(self.ReadHidden) .. ", shared strings: " .. Utility.YesNo(self.ReadsSharedStrings),
 		"]]",
 	}, "\n")
-	table.insert(self.Roots, self:NewHolder("ModuleScript", BRAND .. " Info", Xml.Source(Information)))
+	table.insert(self.Roots, self:NewHolder("ModuleScript", BRAND .. " Info", { { Type = "ProtectedString", Name = "Source", Value = Information } }))
 end
 
 local function TryOverride(Property, Object, Forgiving)
@@ -2151,12 +2509,13 @@ function Session:PlanFor(ClassName)
 	local Plan = self.Plans[ClassName]
 	if Plan then return Plan end
 
-	local Properties, Slots, Rivalries = {}, {}, {}
+	local Properties, Slots, ByName, Rivalries = {}, {}, {}, {}
 	for _, Property in ipairs(Schema.PropertiesOf(ClassName)) do
 		if self:CanWrite(Property) then
 			PrepareProperty(Property)
 			table.insert(Properties, Property)
 			Slots[Property.Name] = #Properties
+			ByName[Property.Name] = Property
 		end
 	end
 	for Slot, Property in ipairs(Properties) do
@@ -2168,6 +2527,7 @@ function Session:PlanFor(ClassName)
 
 	Plan = {
 		Properties = Properties,
+		ByName = ByName,
 		Defaults = {},
 		Rivalries = #Rivalries > 0 and Rivalries or nil,
 		IsMesh = Schema.Inherits(ClassName, "TriangleMeshPart"),
@@ -2237,12 +2597,13 @@ local function EncodeSlots(self, Node, Plan, Values, FirstSlot, ProtectFirst)
 	local AttributeSlot, CollisionSlot = Plan.AttributeSlot, Plan.CollisionSlot
 	local WasConverted = Node.OriginalClass ~= nil
 	local MarksCollision = Plan.IsMesh and self.CollisionName ~= nil
+	local Group = self.Group
 
 	for Slot = FirstSlot, #Properties do
 		CurrentSlot = Slot
 		local Property = Properties[Slot]
 		if Slot == SourceSlot then
-			Lines[Slot] = Xml.Source(Node.Source or "")
+			if Group then self:Collect(Group, Property, Node.Source or "") else Lines[Slot] = Xml.Source(Node.Source or "") end
 			continue
 		end
 
@@ -2284,6 +2645,10 @@ local function EncodeSlots(self, Node, Plan, Values, FirstSlot, ProtectFirst)
 			if Default ~= UNREADABLE and (Default == Value or (Default == DEFAULT_IS_NIL and Value == nil)) then continue end
 		end
 
+		if Group then
+			if Protected then pcall(self.Collect, self, Group, Property, Value) else self:Collect(Group, Property, Value) end
+			continue
+		end
 		if Values then Values[Slot] = Value end
 		local KnownLines = Property.KnownLines
 		local Line = KnownLines and Value ~= nil and (Value ~= 0 or 1 / Value > 0) and KnownLines[Value]
@@ -2311,9 +2676,7 @@ local function DropRivals(Rivalries, Lines, Values)
 	end
 end
 
-function Session:WriteProperties(Node, Plan, Write)
-	local Lines = self.Lines
-	local Values = Plan.Rivalries and {}
+function Session:ReadSlots(Node, Plan, Values)
 	local FirstSlot, ProtectFirst = 1, false
 	HasCollision = false
 
@@ -2323,7 +2686,12 @@ function Session:WriteProperties(Node, Plan, Write)
 		if ProtectFirst and CurrentSlot == FirstSlot then error(Message, 0) end
 		FirstSlot, ProtectFirst = CurrentSlot, true
 	end
+end
 
+function Session:WriteProperties(Node, Plan, Write)
+	local Lines = self.Lines
+	local Values = Plan.Rivalries and {}
+	self:ReadSlots(Node, Plan, Values)
 	if Plan.Rivalries then DropRivals(Plan.Rivalries, Lines, Values) end
 	for Slot = 1, #Plan.Properties do
 		local Line = Lines[Slot]
@@ -2334,12 +2702,16 @@ function Session:WriteProperties(Node, Plan, Write)
 	end
 end
 
+local HOLDER_SESSION = { HideIdentity = function(_, Text) return Text end }
+
 function Session:WriteNode(Node, Write)
 	self:Breathe()
 	if Node.IsHolder then
 		Write('<Item class="' .. Node.ClassName .. '" referent="' .. Node.Reference .. '"><Properties>')
-		Write('<string name="Name">' .. EscapeText(Node.Name) .. "</string>")
-		if Node.Properties then Write(Node.Properties) end
+		for _, Entry in ipairs(Node.Values) do
+			local TagName, Text = PropertyTypes[Entry.Type].Encode(Entry.Value, HOLDER_SESSION)
+			Write("<" .. TagName .. ' name="' .. Entry.Name .. '">' .. Text .. "</" .. TagName .. ">")
+		end
 	else
 		local Plan = self:PlanFor(Node.ClassName)
 		Write(Plan.Opening .. Node.Reference .. '"><Properties>')
@@ -2366,6 +2738,241 @@ function Session:WriteDocument(Write)
 		Write("</SharedStrings>")
 	end
 	Write("</roblox>")
+end
+
+function Session:ReferenceNumber(Value, Property)
+	local Reference = Value ~= NO_VALUE and self.References[Value]
+	if not Reference or (self.Converted[Value] and Property.Type ~= "Instance") then return -1 end
+	return tonumber(string.sub(Reference, 4), 16)
+end
+
+function Session:GroupFor(ClassName)
+	local Group = self.Groups[ClassName]
+	if not Group then
+		Group = { ClassName = ClassName, References = {}, Count = 0, Columns = {}, ColumnOrder = {} }
+		self.Groups[ClassName] = Group
+		table.insert(self.GroupOrder, Group)
+	end
+	return Group
+end
+
+function Session:PrepareValue(Property, Value)
+	local BinaryType = Property.BinaryType
+	if not BinaryType then
+		if self.Settings.Debug and not self.Warned[Property.Type] then
+			self.Warned[Property.Type] = true
+			warn("can't write value type", Property.Type, "(" .. Property.Name .. ")")
+		end
+		return nil
+	end
+	if typeof(Value) ~= Property.Reads and not IsExpectedType(Property, Value) then return nil end
+	if Value == nil then return NO_VALUE end
+	if BinaryType.Prepare then return BinaryType.Prepare(Value, self) end
+	return Value
+end
+
+function Session:Collect(Group, Property, Value)
+	local Prepared = self:PrepareValue(Property, Value)
+	if Prepared == nil then return end
+	local Column = Group.Columns[Property.Name]
+	if not Column then
+		Column = { Property = Property, Values = {} }
+		Group.Columns[Property.Name] = Column
+		table.insert(Group.ColumnOrder, Column)
+	end
+	Column.Values[Group.Count] = Prepared
+end
+
+function Session:MergeRivals(Group, Plan)
+	local Index = Group.Count
+	for _, Rivalry in ipairs(Plan.Rivalries) do
+		local NewerProperty = Plan.Properties[Rivalry.NewerSlot]
+		local Newer = Group.Columns[NewerProperty.Name]
+		local NewerValue = Newer and Newer.Values[Index]
+		if NewerValue == nil then continue end
+
+		local OlderProperty = Plan.Properties[Rivalry.OlderSlots[1]]
+		for _, OlderSlot in ipairs(Rivalry.OlderSlots) do
+			local Candidate = Plan.Properties[OlderSlot]
+			local Column = Group.Columns[Candidate.Name]
+			if Column and Column.Values[Index] ~= nil then
+				OlderProperty = Candidate
+				break
+			end
+		end
+		if NewerProperty.Type ~= "Content" or OlderProperty.Reads ~= "string" then continue end
+
+		local Older = Group.Columns[OlderProperty.Name]
+		local OlderValue = Older and Older.Values[Index]
+		Newer.Values[Index] = nil
+		if OlderValue == nil or OlderValue == "" then self:Collect(Group, OlderProperty, NewerValue == NO_VALUE and "" or NewerValue) end
+	end
+end
+
+function Session:CollectNode(Node, ParentReference)
+	self:Breathe()
+	local Group = self:GroupFor(Node.ClassName)
+	local Reference = tonumber(string.sub(Node.Reference, 4), 16)
+	local Plan = self:PlanFor(Node.ClassName)
+	Group.Count += 1
+	Group.References[Group.Count] = Reference
+
+	if Node.IsHolder then
+		for _, Entry in ipairs(Node.Values) do
+			local Property = Plan.ByName[Entry.Name]
+			if not Property then
+				Property = Schema.NewProperty(Entry.Name, Entry.Type, "", false, nil)
+				PrepareProperty(Property)
+			end
+			self:Collect(Group, Property, Entry.Value)
+		end
+	else
+		self.Group = Group
+		self:ReadSlots(Node, Plan, nil)
+		self.Group = nil
+		if Plan.Rivalries then self:MergeRivals(Group, Plan) end
+	end
+
+	for _, Child in ipairs(Node.Children) do self:CollectNode(Child, Reference) end
+	table.insert(self.ChildNumbers, Reference)
+	table.insert(self.ParentNumbers, ParentReference)
+	self.Written += 1
+end
+
+function Session:FillColumn(Group, Column)
+	local Values, Property = Column.Values, Column.Property
+	local Fill = nil
+	for Index = 1, Group.Count do
+		if Values[Index] ~= nil then continue end
+		if Fill == nil then
+			local Default = self:DefaultOf(Group.ClassName, Property)
+			if Default == DEFAULT_IS_NIL then Default = nil end
+			if Default ~= UNREADABLE then Fill = self:PrepareValue(Property, Default) end
+			if Fill == nil then
+				local BinaryType = Property.BinaryType
+				Fill = BinaryType.Blank
+				if Property.Type == "SharedString" then Fill = BinaryType.Prepare(Fill, self) end
+			end
+		end
+		Values[Index] = Fill
+	end
+end
+
+function Session:WriteBinary(Write)
+	self.Groups, self.GroupOrder, self.ChildNumbers, self.ParentNumbers = {}, {}, {}, {}
+	for _, Root in ipairs(self.Roots) do self:CollectNode(Root, -1) end
+
+	local ColumnCount, ColumnsDone = 0, 0
+	for _, Group in ipairs(self.GroupOrder) do
+		local UsedColumns = {}
+		for _, Column in ipairs(Group.ColumnOrder) do
+			if next(Column.Values) == nil then continue end
+			self:FillColumn(Group, Column)
+			table.insert(UsedColumns, Column)
+			self:Breathe()
+		end
+		Group.ColumnOrder = UsedColumns
+		ColumnCount += #UsedColumns
+	end
+	self.OnPause = function() self:ShowMessage("Packing file  " .. Utility.FormatSize(self.WrittenBytes), ColumnsDone / math.max(ColumnCount, 1)) end
+
+	local function Pause()
+		self:Breathe()
+	end
+
+	local function WriteChunk(Name, Writer, KeepsRaw)
+		local Packed = not KeepsRaw and Compress(Writer.Data, Writer.Length, Pause) or nil
+		Write(Name .. string.pack("<I4I4I4", Packed and #Packed or 0, Writer.Length, 0))
+		Write(Packed or Writer:Finish())
+	end
+
+	Write("<roblox!\137\255\r\n\26\n" .. string.pack("<I2i4i4I8", 0, #self.GroupOrder, self.Written, 0))
+	if self.Settings.IsModel then
+		local Writer = ByteWriter.New(64)
+		Writer:Unsigned(1)
+		Writer:Text("ExplicitAutoJoints")
+		Writer:Text("true")
+		WriteChunk("META", Writer)
+	end
+
+	if #self.SharedTexts > 0 then
+		local Writer = ByteWriter.New(4096)
+		Writer:Unsigned(0)
+		Writer:Unsigned(#self.SharedTexts)
+		for Position, Entry in ipairs(self.SharedTexts) do
+			Writer:Raw(string.format("moral%011d", Position))
+			Writer:Text(Entry.Text)
+			self:Breathe()
+		end
+		WriteChunk("SSTR", Writer)
+	end
+
+	for Position, Group in ipairs(self.GroupOrder) do
+		local Class = Schema.Classes[Group.ClassName]
+		local IsService = not self.Settings.IsModel and Class ~= nil and Class.IsService == true
+		local Writer = ByteWriter.New(64 + #Group.ClassName + Group.Count * 5)
+		Writer:Unsigned(Position - 1)
+		Writer:Text(Group.ClassName)
+		Writer:Byte(IsService and 1 or 0)
+		Writer:Unsigned(Group.Count)
+		Writer:References(Group.References, Group.Count, Pause)
+		if IsService then Writer:Raw(string.rep("\1", Group.Count)) end
+		WriteChunk("INST", Writer)
+	end
+
+	for Position, Group in ipairs(self.GroupOrder) do
+		for _, Column in ipairs(Group.ColumnOrder) do
+			local Property = Column.Property
+			local Writer = ByteWriter.New(64 + #Property.Name + Group.Count * 4)
+			Writer:Unsigned(Position - 1)
+			Writer:Text(Property.Name)
+			Writer:Byte(Property.BinaryType.Id)
+			local Success, Message = pcall(Property.BinaryType.Write, Writer, Column.Values, Group.Count, Pause, self, Property)
+			if Success then WriteChunk("PROP", Writer) else warn("couldn't save " .. Group.ClassName .. "." .. Property.Name .. ": " .. tostring(Message)) end
+			Column.Values = nil
+			ColumnsDone += 1
+			self:Breathe()
+		end
+	end
+
+	local Writer = ByteWriter.New(5 + #self.ChildNumbers * 8)
+	Writer:Byte(0)
+	Writer:Unsigned(#self.ChildNumbers)
+	Writer:References(self.ChildNumbers, #self.ChildNumbers, Pause)
+	Writer:References(self.ParentNumbers, #self.ParentNumbers, Pause)
+	WriteChunk("PRNT", Writer)
+
+	local Ending = ByteWriter.New(9)
+	Ending:Raw("</roblox>")
+	WriteChunk("END\0", Ending, true)
+end
+
+local function KeepsBinaryFiles()
+	if not (Executor.ReadFile and Executor.WriteFile) then return false end
+	local Bytes = {}
+	for Code = 0, 255 do Bytes[Code + 1] = string.char(Code) end
+	local Sample = table.concat(Bytes) .. "\r\n\0\n\r\255\254"
+	local Path = CACHE_FOLDER .. "/binary check.bin"
+	local Success, Matches = pcall(function()
+		Executor.EnsureFolder(CACHE_FOLDER)
+		Executor.WriteFile(Path, Sample)
+		if Executor.AppendFile then
+			Executor.AppendFile(Path, Sample)
+			return Executor.ReadFile(Path) == Sample .. Sample
+		end
+		return Executor.ReadFile(Path) == Sample
+	end)
+	return Success and Matches
+end
+
+function Session:ShouldWriteBinary()
+	local Settings = self.Settings
+	local Ending = type(Settings.FileName) == "string" and string.match(string.lower(Settings.FileName), "%.rbx[lm]x?$")
+	local Format = Ending or string.lower(tostring(Settings.Format))
+	if string.sub(Format, -1) == "x" or Format == "xml" then return false end
+	if Settings.Callback or KeepsBinaryFiles() then return true end
+	warn("this executor can't write binary files, saving as " .. (Settings.IsModel and ".rbxmx" or ".rbxlx") .. " instead (it opens in Studio too)")
+	return false
 end
 
 local function CleanFileName(Name)
@@ -2400,7 +3007,7 @@ end
 
 function Session:ChoosePath()
 	local Settings = self.Settings
-	local Extension = Settings.IsModel and ".rbxmx" or ".rbxlx"
+	local Extension = (Settings.IsModel and ".rbxm" or ".rbxl") .. (self.IsBinary and "" or "x")
 	local Base = self:ChooseName()
 	if type(Settings.Folder) == "string" and Settings.Folder ~= "" then
 		pcall(Executor.EnsureFolder, Settings.Folder)
@@ -2427,9 +3034,10 @@ end
 
 function Session:Export()
 	local Callback = self.Settings.Callback
+	if not Callback and not Executor.WriteFile then error("this executor has no writefile; pass a Callback option instead", 0) end
+	self.IsBinary = self:ShouldWriteBinary()
 	local Path = not Callback and self:ChoosePath() or nil
 	self.Path = Path
-	if not Callback and not Executor.WriteFile then error("this executor has no writefile; pass a Callback option instead", 0) end
 
 	local Streams = self:ShouldStream()
 	self.IsStreaming = Streams
@@ -2461,7 +3069,7 @@ function Session:Export()
 	self.OnPause = function()
 		self:ShowMessage("Saving instances  " .. Utility.FormatCount(self.Written) .. " / " .. Utility.FormatCount(self.Found), self.Found > 0 and self.Written / self.Found or 0)
 	end
-	self:WriteDocument(Write)
+	if self.IsBinary then self:WriteBinary(Write) else self:WriteDocument(Write) end
 	Flush()
 	self.OnPause = nil
 	self:DestroySamples()
