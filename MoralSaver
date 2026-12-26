@@ -2743,7 +2743,7 @@ end
 function Session:ReferenceNumber(Value, Property)
 	local Reference = Value ~= NO_VALUE and self.References[Value]
 	if not Reference or (self.Converted[Value] and Property.Type ~= "Instance") then return -1 end
-	return tonumber(string.sub(Reference, 4), 16)
+	return self.BinaryNumbers[Reference] or -1
 end
 
 function Session:GroupFor(ClassName)
@@ -2809,13 +2809,15 @@ function Session:MergeRivals(Group, Plan)
 	end
 end
 
-function Session:CollectNode(Node, ParentReference)
+function Session:CollectNode(Node, ParentNumber)
 	self:Breathe()
 	local Group = self:GroupFor(Node.ClassName)
-	local Reference = tonumber(string.sub(Node.Reference, 4), 16)
+	local Number = #self.ChildNumbers + self.OpenNodes
+	self.BinaryNumbers[Node.Reference] = Number
+	self.OpenNodes += 1
 	local Plan = self:PlanFor(Node.ClassName)
 	Group.Count += 1
-	Group.References[Group.Count] = Reference
+	Group.References[Group.Count] = Number
 
 	if Node.IsHolder then
 		for _, Entry in ipairs(Node.Values) do
@@ -2833,9 +2835,10 @@ function Session:CollectNode(Node, ParentReference)
 		if Plan.Rivalries then self:MergeRivals(Group, Plan) end
 	end
 
-	for _, Child in ipairs(Node.Children) do self:CollectNode(Child, Reference) end
-	table.insert(self.ChildNumbers, Reference)
-	table.insert(self.ParentNumbers, ParentReference)
+	for _, Child in ipairs(Node.Children) do self:CollectNode(Child, Number) end
+	self.OpenNodes -= 1
+	table.insert(self.ChildNumbers, Number)
+	table.insert(self.ParentNumbers, ParentNumber)
 	self.Written += 1
 end
 
@@ -2860,6 +2863,7 @@ end
 
 function Session:WriteBinary(Write)
 	self.Groups, self.GroupOrder, self.ChildNumbers, self.ParentNumbers = {}, {}, {}, {}
+	self.BinaryNumbers, self.OpenNodes = {}, 0
 	for _, Root in ipairs(self.Roots) do self:CollectNode(Root, -1) end
 
 	local ColumnCount, ColumnsDone = 0, 0
