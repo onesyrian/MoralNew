@@ -2,7 +2,7 @@
 local NAME = "Moral"
 local VERSION = "1.0.0"
 local DEFAULT_DECOMPILER_URL = ""
-local DATA_FOLDER = "Aether"
+local DATA_FOLDER = "Moral"
 local NONE = newproxy(false)
 local NIL = newproxy(false)
 
@@ -134,38 +134,32 @@ end
 local base64
 
 do
-	local alphabet = buffer.fromstring("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+	local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local pairsTable = buffer.create(8192)
+	for i = 0, 4095 do
+		buffer.writeu8(pairsTable, i * 2, string.byte(alphabet, i // 64 + 1))
+		buffer.writeu8(pairsTable, i * 2 + 1, string.byte(alphabet, i % 64 + 1))
+	end
 
 	local function encode(input)
 		local length = #input
 		if length == 0 then
 			return ""
 		end
-		local source = buffer.fromstring(input)
-		local output = buffer.create(((length + 2) // 3) * 4)
+		local padding = -length % 3
+		local source = buffer.create(length + padding)
+		buffer.writestring(source, 0, input)
+		local size = (length + padding) // 3 * 4
+		local output = buffer.create(size)
 		local o = 0
-		local whole = length - length % 3
-		for i = 0, whole - 1, 3 do
-			local v = buffer.readu8(source, i) * 65536 + buffer.readu8(source, i + 1) * 256 + buffer.readu8(source, i + 2)
-			buffer.writeu8(output, o, buffer.readu8(alphabet, v // 262144))
-			buffer.writeu8(output, o + 1, buffer.readu8(alphabet, v // 4096 % 64))
-			buffer.writeu8(output, o + 2, buffer.readu8(alphabet, v // 64 % 64))
-			buffer.writeu8(output, o + 3, buffer.readu8(alphabet, v % 64))
+		for i = 0, length - 1, 3 do
+			local a, b, c = buffer.readu8(source, i), buffer.readu8(source, i + 1), buffer.readu8(source, i + 2)
+			buffer.writeu16(output, o, buffer.readu16(pairsTable, (a * 16 + b // 16) * 2))
+			buffer.writeu16(output, o + 2, buffer.readu16(pairsTable, (b % 16 * 256 + c) * 2))
 			o += 4
 		end
-		local rest = length - whole
-		if rest == 1 then
-			local v = buffer.readu8(source, whole) * 65536
-			buffer.writeu8(output, o, buffer.readu8(alphabet, v // 262144))
-			buffer.writeu8(output, o + 1, buffer.readu8(alphabet, v // 4096 % 64))
-			buffer.writeu8(output, o + 2, 61)
-			buffer.writeu8(output, o + 3, 61)
-		elseif rest == 2 then
-			local v = buffer.readu8(source, whole) * 65536 + buffer.readu8(source, whole + 1) * 256
-			buffer.writeu8(output, o, buffer.readu8(alphabet, v // 262144))
-			buffer.writeu8(output, o + 1, buffer.readu8(alphabet, v // 4096 % 64))
-			buffer.writeu8(output, o + 2, buffer.readu8(alphabet, v // 64 % 64))
-			buffer.writeu8(output, o + 3, 61)
+		if padding > 0 then
+			buffer.fill(output, size - padding, 61, padding)
 		end
 		return buffer.tostring(output)
 	end
@@ -205,7 +199,7 @@ do
 
 	base64 = encode
 	if #candidates > 1 then
-		local sample = string.rep("\0\1\2\3aether\255\128", 400)
+		local sample = string.rep("\0\1\2\3moral\255\128", 400)
 		local best = math.huge
 		for _, fn in candidates do
 			local started = os.clock()
@@ -402,6 +396,9 @@ local ATTRIBUTE_WRITERS = {
 }
 
 local function serializeAttributes(attributes, emptyValue)
+	if next(attributes) == nil then
+		return emptyValue
+	end
 	local names = {}
 	for name, value in attributes do
 		if type(name) == "string" and ATTRIBUTE_IDS[typeof(value)] then
@@ -936,6 +933,9 @@ for code = 1, 31 do
 end
 
 local function xmlText(s)
+	if not string.find(s, "[%c&<>]") then
+		return s
+	end
 	if string.find(s, "\0", 1, true) then
 		s = string.gsub(s, "\0", "")
 	end
@@ -989,12 +989,23 @@ local function xyz(x, y, z, fmt)
 	return text
 end
 
+local CFRAME_TAGS = { "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22" }
+local CFRAME_FORMAT = ""
+for _, tag in CFRAME_TAGS do
+	CFRAME_FORMAT ..= "<" .. tag .. ">%.9g</" .. tag .. ">"
+end
+
 local function cframeText(v)
-	local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = v:GetComponents()
-	return xyz(x, y, z, f32)
-		.. "<R00>" .. f32(r00) .. "</R00><R01>" .. f32(r01) .. "</R01><R02>" .. f32(r02)
-		.. "</R02><R10>" .. f32(r10) .. "</R10><R11>" .. f32(r11) .. "</R11><R12>" .. f32(r12)
-		.. "</R12><R20>" .. f32(r20) .. "</R20><R21>" .. f32(r21) .. "</R21><R22>" .. f32(r22) .. "</R22>"
+	local x, y, z, a, b, c, d, e, f, g, h, i = v:GetComponents()
+	local sum = x + y + z + a + b + c + d + e + f + g + h + i
+	if sum - sum == 0 then
+		return string.format(CFRAME_FORMAT, x, y, z, a, b, c, d, e, f, g, h, i)
+	end
+	local parts = { x, y, z, a, b, c, d, e, f, g, h, i }
+	for n, tag in CFRAME_TAGS do
+		parts[n] = "<" .. tag .. ">" .. f32(parts[n]) .. "</" .. tag .. ">"
+	end
+	return table.concat(parts)
 end
 
 local function udimText(scaleTag, offsetTag, v)
@@ -1057,7 +1068,12 @@ local ENCODERS = {
 		return "Vector2", xyz(v.X, v.Y, nil, f32)
 	end,
 	Vector3 = function(v)
-		return "Vector3", xyz(v.X, v.Y, v.Z, f32)
+		local x, y, z = v.X, v.Y, v.Z
+		local sum = x + y + z
+		if sum - sum == 0 then
+			return "Vector3", string.format("<X>%.9g</X><Y>%.9g</Y><Z>%.9g</Z>", x, y, z)
+		end
+		return "Vector3", xyz(x, y, z, f32)
 	end,
 	Vector2int16 = function(v)
 		return "Vector2int16", xyz(v.X, v.Y, nil, int)
@@ -1075,6 +1091,11 @@ local ENCODERS = {
 		return "OptionalCoordinateFrame", "<CFrame>" .. cframeText(v) .. "</CFrame>"
 	end,
 	Color3 = function(v)
+		local r, g, b = v.R, v.G, v.B
+		local sum = r + g + b
+		if sum - sum == 0 then
+			return "Color3", string.format("<R>%.9g</R><G>%.9g</G><B>%.9g</B>", r, g, b)
+		end
 		return "Color3", "<R>" .. f32(v.R) .. "</R><G>" .. f32(v.G) .. "</G><B>" .. f32(v.B) .. "</B>"
 	end,
 	Color3uint8 = function(v)
@@ -1147,34 +1168,52 @@ local ENCODERS = {
 	end,
 }
 
-local function encodeValue(ctx, prop, value)
+local function encodeRef(value, ctx, prop)
+	if value == nil then
+		return "Ref", "null"
+	end
+	if typeof(value) ~= "Instance" then
+		return nil
+	end
+	local ref = ctx.refs[value]
+	if not ref or (ctx.converted[value] and prop.Type ~= "Instance") then
+		return "Ref", "null"
+	end
+	return "Ref", ref
+end
+
+local function encodeEnum(value)
+	local kind = typeof(value)
+	if kind == "EnumItem" then
+		return "token", tostring(value.Value)
+	elseif kind == "number" then
+		return "token", int(value)
+	end
+	return nil
+end
+
+local function encodeUnknown()
+	return nil
+end
+
+local CACHED_TYPES = { bool = true, int = true, int64 = true, float = true, double = true, string = true, ContentId = true }
+local CACHE_LIMIT = 4096
+
+local function prepareProperty(prop)
+	if prop.encode then
+		return
+	end
 	local category = prop.Category
 	if category == "Class" then
-		if value == nil then
-			return "Ref", "null"
-		end
-		if typeof(value) ~= "Instance" then
-			return nil
-		end
-		local ref = ctx.refs[value]
-		if not ref or (ctx.converted[value] and prop.Type ~= "Instance") then
-			return "Ref", "null"
-		end
-		return "Ref", ref
+		prop.encode, prop.expected = encodeRef, "Instance"
 	elseif category == "Enum" then
-		local kind = typeof(value)
-		if kind == "EnumItem" then
-			return "token", tostring(value.Value)
-		elseif kind == "number" then
-			return "token", int(value)
-		end
-		return nil
+		prop.encode, prop.expected = encodeEnum, "EnumItem"
+	else
+		prop.encode, prop.expected = ENCODERS[prop.Type] or encodeUnknown, VALUE_TYPEOF[prop.Type]
 	end
-	local encoder = ENCODERS[prop.Type]
-	if not encoder then
-		return nil
+	if category == "Enum" or (category ~= "Class" and CACHED_TYPES[prop.Type] and prop.Name ~= "Name") then
+		prop.cache, prop.cacheSize = {}, 0
 	end
-	return encoder(value, ctx)
 end
 
 --[[Status]]--
@@ -1331,10 +1370,10 @@ local function resolveDecompiler(option, timeLimit)
 	end
 	if type(module) == "table" and type(module.decompile) == "function" then
 		local decompileBytecode = module.decompile
-		local name = "Aether Decompiler v" .. tostring(module.Version or "?") .. (module.Build and " (build " .. tostring(module.Build) .. ")" or "")
+		local name = "Moral Decompiler v" .. tostring(module.Version or "?") .. (module.Build and " (build " .. tostring(module.Build) .. ")" or "")
 		-- a decompiler that runs elsewhere (e.g. on a server) sets Remote = true, so several scripts are sent at once
 		return function(bytecode, inst)
-			-- header: "-- Decompiled with Aether Decompiler v... (build ...)" and the Discord link
+			-- header: "-- Decompiled with Moral Decompiler v... (build ...)" and the Discord link
 			return decompileBytecode(bytecode, { header = true, cache = false, timeLimit = timeLimit, scriptName = inst.Name })
 		end, name, true, module.Remote == true
 	end
@@ -1528,9 +1567,11 @@ local NIL_HOLDERS = {
 	{ "BaseWrap", "MeshPart", "Wraps" },
 }
 
+local FRAME_BUDGET = 0.1
+
 local function tick(ctx)
 	local now = os.clock()
-	if now - ctx.lastYield > 0.025 then
+	if now - ctx.lastYield > FRAME_BUDGET then
 		if ctx.onYield then
 			ctx.onYield()
 		end
@@ -1601,7 +1642,7 @@ local function isIgnored(ctx, inst, className)
 	if not ctx.options.SaveNotArchivable and not inst.Archivable then
 		return true
 	end
-	if ctx.options.SkipDefaultPlayerScripts and DEFAULT_PLAYER_SCRIPTS[inst.Name] == className then
+	if SCRIPT_CLASSES[className] and ctx.options.SkipDefaultPlayerScripts and DEFAULT_PLAYER_SCRIPTS[inst.Name] == className then
 		local parent = inst.Parent
 		if parent and (parent.ClassName == "StarterPlayerScripts" or parent.ClassName == "PlayerScripts") then
 			return true
@@ -1672,7 +1713,7 @@ local function collect(ctx, inst)
 		return nil
 	end
 
-	local node = { inst = inst, class = saveClass, originalClass = originalClass, ref = newRef(ctx, inst), children = {} }
+	local node = { inst = inst, class = saveClass, originalClass = originalClass, ref = newRef(ctx, inst), children = false }
 	if originalClass then
 		ctx.converted[inst] = true
 	end
@@ -1691,12 +1732,20 @@ local function collect(ctx, inst)
 	end
 	local ok, children = pcall(inst.GetChildren, inst)
 	if ok then
-		for _, child in children do
-			local childNode = collect(ctx, child)
+		local total, kept = #children, 0
+		for i = 1, total do
+			local childNode = collect(ctx, children[i])
 			if childNode then
-				table.insert(node.children, childNode)
+				kept += 1
+				children[kept] = childNode
 			end
 		end
+		for i = total, kept + 1, -1 do
+			children[i] = nil
+		end
+		node.children = children
+	else
+		node.children = {}
 	end
 	if deep then
 		ctx.decompileIgnoring -= 1
@@ -1775,6 +1824,10 @@ local function scriptSource(ctx, node)
 	end
 
 	if bytecode then
+		while ctx.pending[bytecode] do
+			table.insert(ctx.pending[bytecode], coroutine.running())
+			coroutine.yield()
+		end
 		local cached = ctx.scriptCache[bytecode]
 		if cached then
 			ctx.stats.cached += 1
@@ -1782,12 +1835,31 @@ local function scriptSource(ctx, node)
 		end
 	end
 
+	local known = bytecode and ctx.failures[bytecode]
+	if known then
+		ctx.stats.failed += 1
+		return known
+	end
+
+	if bytecode then
+		ctx.pending[bytecode] = {}
+	end
 	local ok, output = runWithTimeout(ctx.options.DecompileTimeout + 5, ctx.decompiler, bytecode, inst)
+	local waiters = bytecode and ctx.pending[bytecode]
+	if waiters then
+		ctx.pending[bytecode] = nil
+		for _, thread in waiters do
+			task.defer(thread)
+		end
+	end
 	if not ok or type(output) ~= "string" or output == "" then
 		ctx.stats.failed += 1
-		output = "-- Decompile failed3: " .. tostring(output)
+		output = "-- Decompile failed: " .. tostring(output)
 		if bytecode and not ctx.options.SaveBytecode then
 			output ..= "\n-- Bytecode (base64): " .. base64(bytecode)
+		end
+		if bytecode and not ctx.decompilerRemote then
+			ctx.failures[bytecode] = output
 		end
 		return output
 	end
@@ -1803,12 +1875,45 @@ end
 --[[Writing]]--
 -- Roblox keeps a legacy Id property and a newer *Content twin (MeshId/MeshContent, TextureID/TextureContent,
 -- Image/ImageContent...). Studio refuses a file where both are written with different values, so only one is kept.
-local function contentTwins(name)
-	local base = string.match(name, "^(.-)Content$")
-	if not base or base == "" then
-		return nil
+local function writePlan(ctx, className)
+	local plan = ctx.plans[className]
+	if plan then
+		return plan
 	end
-	return { base .. "Id", base .. "ID", base }
+	local props, slots, twins = {}, {}, {}
+	for _, prop in Api.propsOf(className) do
+		local name = prop.Name
+		local unreadable = prop.Type == "SharedString" and not ctx.sharedStrings and not (prop.Fix and not prop.Fix.last) and not (ctx.collisionShared and COLLISION_SHARED[name])
+		if not ctx.ignoreProps[name] and not unreadable then
+			prepareProperty(prop)
+			table.insert(props, prop)
+			slots[name] = #props
+		end
+	end
+	for i, prop in props do
+		local base = string.match(prop.Name, "^(.+)Content$")
+		if base then
+			local rivals = {}
+			for _, suffix in { "Id", "ID", "" } do
+				table.insert(rivals, slots[base .. suffix])
+			end
+			if #rivals > 0 then
+				table.insert(twins, { slot = i, rivals = rivals })
+			end
+		end
+	end
+	plan = {
+		props = props,
+		twins = #twins > 0 and twins or nil,
+		mesh = Api.isA(className, "TriangleMeshPart"),
+		defaults = {},
+		source = slots.Source,
+		attributes = slots.AttributesSerialize,
+		collision = slots.PhysicalConfigData,
+		header = '<Item class="' .. className .. '" referent="',
+	}
+	ctx.plans[className] = plan
+	return plan
 end
 
 local function isEmptyValue(value)
@@ -1824,108 +1929,172 @@ local function isEmptyValue(value)
 	return false
 end
 
-local function writeProperties(ctx, node, emit)
-	local realEmit = emit
-	local written = {}
-	local order = {}
-	emit = function(line, name, value)
-		if name then
-			written[name] = { line = line, empty = isEmptyValue(value) }
-		end
-		table.insert(order, name or line)
-		if not name then
-			written[line] = { line = line, raw = true }
-		end
+local cursor = 0
+local solid = false
+
+local function markedAttributes(ctx, node, mark)
+	local ok, attributes = pcall(node.inst.GetAttributes, node.inst)
+	attributes = ok and attributes or {}
+	if node.originalClass then
+		attributes.MoralClass = node.originalClass
 	end
-	local inst = node.inst
-	local compareDefaults = ctx.options.IgnoreDefaultProperties
-	local hasCollisionData = false
-	for _, prop in Api.propsOf(node.class) do
-		local name = prop.Name
-		if ctx.ignoreProps[name] or (prop.Type == "SharedString" and not ctx.sharedStrings and not (prop.Fix and not prop.Fix.last) and not (ctx.collisionShared and COLLISION_SHARED[name])) then
-			continue
+	if mark then
+		ctx.stats.fidelity += 1
+		attributes.MoralRebuildCollision = ctx.collisionMarker
+	end
+	return serializeAttributes(attributes, "")
+end
+
+local function encodeLine(ctx, node, prop, value, careful)
+	local cache = prop.cache
+	if cache and (value ~= value or (value == 0 and 1 / value < 0)) then
+		cache = nil
+	end
+	local ok, tag, text = true, nil, nil
+	if careful then
+		ok, tag, text = pcall(prop.encode, value, ctx, prop)
+	else
+		tag, text = prop.encode(value, ctx, prop)
+	end
+	if not (ok and tag) then
+		if ctx.options.Debug and not ctx.warned[prop.Type] then
+			ctx.warned[prop.Type] = true
+			warn("can't write value type", prop.Type, "(" .. node.class .. "." .. prop.Name .. ")", ok and "" or tag)
 		end
-		if name == "Source" and node.isScript then
-			emit('<ProtectedString name="Source">' .. xmlText(node.source or "") .. "</ProtectedString>")
+		return false
+	end
+	if prop.tag ~= tag then
+		prop.tag, prop.open, prop.close = tag, "<" .. tag .. ' name="' .. prop.Name .. '">', "</" .. tag .. ">"
+	end
+	local line = prop.open .. text .. prop.close
+	if cache and value ~= nil and prop.cacheSize < CACHE_LIMIT then
+		prop.cacheSize += 1
+		cache[value] = line
+	end
+	return line
+end
+
+local function writeSpan(ctx, node, plan, lines, values, first, careful)
+	local inst, props, defaults = node.inst, plan.props, plan.defaults
+	local hidden, noHiddenRefs = ctx.hidden, ctx.noHiddenRefs
+	local compareDefaults = ctx.options.IgnoreDefaultProperties
+	local sourceSlot = node.isScript and plan.source
+	local attributeSlot, collisionSlot = plan.attributes, plan.collision
+	local converted = node.originalClass ~= nil
+	local canMark = plan.mesh and ctx.collisionMarker ~= nil
+	for i = first, #props do
+		cursor = i
+		local prop = props[i]
+		if i == sourceSlot then
+			lines[i] = '<ProtectedString name="Source">' .. xmlText(node.source or "") .. "</ProtectedString>"
 			continue
 		end
 
 		local value
-		local marksCollision = name == "AttributesSerialize" and ctx.collisionMarker and not hasCollisionData and Api.isA(node.class, "TriangleMeshPart")
-		if marksCollision then
-			ctx.stats.fidelity += 1
-		end
-		if name == "AttributesSerialize" and (node.originalClass or marksCollision) then
-			local ok, attributes = pcall(inst.GetAttributes, inst)
-			attributes = ok and attributes or {}
-			if node.originalClass then
-				attributes.AetherClass = node.originalClass
+		local retry = careful and i == first
+		local fix = prop.Fix
+		if i == attributeSlot and (converted or (canMark and not solid)) then
+			value = markedAttributes(ctx, node, canMark and not solid)
+		elseif retry then
+			value = readProperty(ctx, inst, prop, converted)
+		elseif fix and not fix.last and not prop.fixDead then
+			value = fix.read(inst)
+		elseif not prop.Hidden and not prop.directDead then
+			value = inst[prop.Name]
+		elseif hidden and not prop.hiddenDead and not (noHiddenRefs and prop.Category == "Class") then
+			value = hidden(inst, prop.Name)
+			if typeof(value) ~= prop.expected then
+				if not typeMatches(prop, value) then
+					value = readProperty(ctx, inst, prop, converted)
+				elseif type(value) == "buffer" then
+					value = buffer.tostring(value)
+				end
 			end
-			if marksCollision then
-				attributes.AetherRebuildCollision = ctx.collisionMarker
-			end
-			value = serializeAttributes(attributes, "")
+		elseif prop.Preferred or fix or ctx.ugc then
+			value = readProperty(ctx, inst, prop, converted)
 		else
-			value = readProperty(ctx, inst, prop, node.originalClass ~= nil)
-			if value == NONE then
-				continue
-			end
-			if name == "PhysicalConfigData" and type(value) == "string" and #value > 0 then
-				hasCollisionData = true
-			end
+			continue
+		end
+		if value == NONE then
+			continue
+		end
+		if i == collisionSlot and type(value) == "string" and #value > 0 then
+			solid = true
 		end
 
-		if compareDefaults and name ~= "Name" then
-			local default = defaultValue(ctx, node.class, prop)
+		if compareDefaults and prop.Name ~= "Name" then
+			local default = defaults[i]
+			if default == nil then
+				default = defaultValue(ctx, node.class, prop)
+				defaults[i] = default
+			end
 			if default ~= NONE and (default == value or (default == NIL and value == nil)) then
 				continue
 			end
 		end
 
-		local ok, tag, text = pcall(encodeValue, ctx, prop, value)
-		if ok and tag then
-			emit("<" .. tag .. ' name="' .. name .. '">' .. text .. "</" .. tag .. ">", name, value)
-		elseif ctx.options.Debug and not ctx.warned[prop.Type] then
-			ctx.warned[prop.Type] = true
-			warn("can't write value type", prop.Type, "(" .. node.class .. "." .. name .. ")", ok and "" or tag)
+		if values then
+			values[i] = value
 		end
+		local cache = prop.cache
+		local line = cache and value ~= nil and (value ~= 0 or 1 / value > 0) and cache[value]
+		lines[i] = line or encodeLine(ctx, node, prop, value, retry)
+	end
+end
+
+local function writeProperties(ctx, node, plan, emit)
+	local twins = plan.twins
+	local count = #plan.props
+	local lines = ctx.lines
+	local values = twins and {}
+	local first, careful = 1, false
+	solid = false
+	while true do
+		local ok, message = pcall(writeSpan, ctx, node, plan, lines, values, first, careful)
+		if ok then
+			break
+		end
+		if careful and cursor == first then
+			error(message, 0)
+		end
+		first, careful = cursor, true
 	end
 
-	for name, entry in written do
-		local twins = not entry.raw and contentTwins(name)
-		if twins then
-			for _, legacyName in twins do
-				local legacy = written[legacyName]
-				if legacy and not legacy.raw and legacy ~= entry then
-					if legacy.empty and not entry.empty then
-						written[legacyName] = nil
-					else
-						written[name] = nil
+	if twins then
+		for _, twin in twins do
+			local slot = twin.slot
+			if lines[slot] then
+				for _, rival in twin.rivals do
+					if lines[rival] then
+						local dropRival = isEmptyValue(values[rival]) and not isEmptyValue(values[slot])
+						lines[dropRival and rival or slot] = false
+						break
 					end
-					break
 				end
 			end
 		end
 	end
-	for _, key in order do
-		local entry = written[key]
-		if entry then
-			realEmit(entry.line)
-			written[key] = nil
+	for i = 1, count do
+		local line = lines[i]
+		if line then
+			emit(line)
+			lines[i] = false
 		end
 	end
 end
 
 local function writeNode(ctx, node, emit)
 	tick(ctx)
-	emit('<Item class="' .. node.class .. '" referent="' .. node.ref .. '"><Properties>')
 	if node.virtual then
+		emit('<Item class="' .. node.class .. '" referent="' .. node.ref .. '"><Properties>')
 		emit('<string name="Name">' .. xmlText(node.name) .. "</string>")
 		if node.extra then
 			emit(node.extra)
 		end
 	else
-		writeProperties(ctx, node, emit)
+		local plan = writePlan(ctx, node.class)
+		emit(plan.header .. node.ref .. '"><Properties>')
+		writeProperties(ctx, node, plan, emit)
 	end
 	emit("</Properties>")
 	for _, child in node.children do
@@ -1957,7 +2126,7 @@ local function fileNameFor(ctx)
 	base = string.gsub(string.gsub(base, "%s+", " "), "^%s*(.-)%s*$", "%1")
 	base = string.sub(base, 1, 120)
 	if base == "" then
-		base = "aether save"
+		base = "moral save"
 	end
 
 	local folder = options.Folder
@@ -1980,7 +2149,7 @@ local function fileNameFor(ctx)
 end
 
 --[[Main]]--
-local AetherSave = { Name = NAME, Version = VERSION }
+local MoralSave = { Name = NAME, Version = VERSION }
 
 local function testHidden(fn)
 	if not fn then
@@ -2023,6 +2192,14 @@ local function run(options, cleanup)
 	local function setStatus(text, progress)
 		Status.set(status, text, progress)
 	end
+	local lastProgress = 0
+	local function setScriptProgress(current, count)
+		local now = os.clock()
+		if status and (now - lastProgress > 0.03 or current == count) then
+			lastProgress = now
+			setStatus("Decompiling scripts  " .. commas(current) .. " / " .. commas(count), current / count)
+		end
+	end
 
 	local ctx = {
 		options = options,
@@ -2032,6 +2209,10 @@ local function run(options, cleanup)
 		characters = {},
 		scripts = {},
 		defaults = {},
+		plans = {},
+		lines = {},
+		pending = {},
+		failures = {},
 		warned = {},
 		found = 0,
 		written = 0,
@@ -2078,7 +2259,7 @@ local function run(options, cleanup)
 	ctx.shareString = function(value)
 		local key = sharedKeys[value]
 		if not key then
-			key = base64(string.format("aether%010d", #sharedList + 1))
+			key = base64(string.format("moral%011d", #sharedList + 1))
 			sharedKeys[value] = key
 			table.insert(sharedList, { key, value })
 		end
@@ -2113,8 +2294,8 @@ local function run(options, cleanup)
 		end
 	end
 	if options.ScriptCache then
-		genv.__AetherScriptCache = genv.__AetherScriptCache or {}
-		ctx.scriptCache = genv.__AetherScriptCache
+		genv.__MoralScriptCache = genv.__MoralScriptCache or {}
+		ctx.scriptCache = genv.__MoralScriptCache
 	else
 		ctx.scriptCache = {}
 	end
@@ -2371,7 +2552,7 @@ local function run(options, cleanup)
 	end
 	if threads == 1 then
 		for i, node in scripts do
-			setStatus("Decompiling scripts  " .. commas(i) .. " / " .. commas(scriptCount), i / scriptCount)
+			setScriptProgress(i, scriptCount)
 			tick(ctx)
 			node.source = scriptSource(ctx, node)
 		end
@@ -2384,9 +2565,9 @@ local function run(options, cleanup)
 				local node = scripts[nextIndex]
 				nextIndex += 1
 				local ok, source = pcall(scriptSource, ctx, node)
-				node.source = ok and source or ("-- Decompile failed2: " .. tostring(source))
+				node.source = ok and source or ("-- Decompile failed: " .. tostring(source))
 				done += 1
-				setStatus("Decompiling scripts  " .. commas(done) .. " / " .. commas(scriptCount), done / scriptCount)
+				setScriptProgress(done, scriptCount)
 			end
 			running -= 1
 			if running == 0 and waiting then
@@ -2452,12 +2633,13 @@ local function run(options, cleanup)
 		sink(text)
 	end
 	local function emit(text)
-		pieceCount += 1
-		pieces[pieceCount] = text
-		pieceBytes += #text
-		if pieceBytes > 1048576 then
+		local length = #text
+		if pieceBytes + length > SEGMENT then
 			flush()
 		end
+		pieceCount += 1
+		pieces[pieceCount] = text
+		pieceBytes += length
 	end
 
 	if stream then
@@ -2538,7 +2720,7 @@ local function run(options, cleanup)
 	print(string.format("saved %s (%s, %s instances, %d/%d scripts decompiled, %.1fs)", path or "to callback", formatBytes(totalBytes), commas(ctx.written), ctx.stats.decompiled + ctx.stats.cached, scriptCount, elapsed))
 	print(string.format("hidden properties: %s, fallback reader: %s, shared strings: %s", ctx.hidden and "yes" or "no", ctx.ugc and "yes" or "no", ctx.sharedStrings and "yes" or "no"))
 	if ctx.stats.fidelity > 0 then
-		warn(string.format("%s mesh parts: collision data couldn't be read, they'll load as Box unless the Aether Collision Fix plugin rebuilds them as %s", commas(ctx.stats.fidelity), ctx.collisionMarker))
+		warn(string.format("%s mesh parts: collision data couldn't be read, they'll load as Box unless the Moral Collision Fix plugin rebuilds them as %s", commas(ctx.stats.fidelity), ctx.collisionMarker))
 	end
 	if ctx.stats.playerGuis > 0 then
 		print(string.format("%d gui(s) built at runtime were saved into StarterGui", ctx.stats.playerGuis))
@@ -2549,16 +2731,16 @@ local function run(options, cleanup)
 	return result, summary
 end
 
-function AetherSave.save(a, b)
-	if genv.__AetherSaving then
+function MoralSave.save(a, b)
+	if genv.__MoralSaving then
 		warn("a save is already running")
 		return nil
 	end
-	genv.__AetherSaving = true
+	genv.__MoralSaving = true
 	local options = readOptions(a, b)
 	local cleanup = {}
 	local ok, result, summary = xpcall(run, debug.traceback, options, cleanup)
-	genv.__AetherSaving = nil
+	genv.__MoralSaving = nil
 	for i = #cleanup, 1, -1 do
 		pcall(cleanup[i], ok, ok and summary or "Save failed, check the console (F9)")
 	end
@@ -2569,12 +2751,12 @@ function AetherSave.save(a, b)
 	return result
 end
 
-genv.__AetherSaving = nil
+genv.__MoralSaving = nil
 
-setmetatable(AetherSave, {
+setmetatable(MoralSave, {
 	__call = function(_, a, b)
-		return AetherSave.save(a, b)
+		return MoralSave.save(a, b)
 	end,
 })
 
-return AetherSave
+return MoralSave
