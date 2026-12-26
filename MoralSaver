@@ -2,7 +2,7 @@
 local NAME = "Moral"
 local VERSION = "1.0.0"
 local DEFAULT_DECOMPILER_URL = ""
-local DATA_FOLDER = "Aether"
+local DATA_FOLDER = "Moral"
 local NONE = newproxy(false)
 local NIL = newproxy(false)
 
@@ -205,7 +205,7 @@ do
 
 	base64 = encode
 	if #candidates > 1 then
-		local sample = string.rep("\0\1\2\3aether\255\128", 400)
+		local sample = string.rep("\0\1\2\3moral\255\128", 400)
 		local best = math.huge
 		for _, fn in candidates do
 			local started = os.clock()
@@ -1321,20 +1321,20 @@ local function resolveDecompiler(option, timeLimit)
 		module = loadModule(option)
 	end
 	if module == nil then
-		module = genv.AetherDecompiler
+		module = genv.MoralDecompiler
 	end
 	if module == nil and DEFAULT_DECOMPILER_URL ~= "" then
 		module = loadModule(DEFAULT_DECOMPILER_URL)
 		if type(module) == "table" and type(module.decompile) == "function" then
-			genv.AetherDecompiler = module -- the next save (and Dex) reuse it instead of downloading it again
+			genv.MoralDecompiler = module -- the next save (and Dex) reuse it instead of downloading it again
 		end
 	end
 	if type(module) == "table" and type(module.decompile) == "function" then
 		local decompileBytecode = module.decompile
-		local name = "Aether Decompiler v" .. tostring(module.Version or "?") .. (module.Build and " (build " .. tostring(module.Build) .. ")" or "")
+		local name = "Moral Decompiler v" .. tostring(module.Version or "?") .. (module.Build and " (build " .. tostring(module.Build) .. ")" or "")
 		-- a decompiler that runs elsewhere (e.g. on a server) sets Remote = true, so several scripts are sent at once
 		return function(bytecode, inst)
-			-- header: "-- Decompiled with Aether Decompiler v... (build ...)" and the Discord link
+			-- header: "-- Decompiled with Moral Decompiler v... (build ...)" and the Discord link
 			return decompileBytecode(bytecode, { header = true, cache = false, timeLimit = timeLimit, scriptName = inst.Name })
 		end, name, true, module.Remote == true
 	end
@@ -1859,10 +1859,10 @@ local function writeProperties(ctx, node, emit)
 			local ok, attributes = pcall(inst.GetAttributes, inst)
 			attributes = ok and attributes or {}
 			if node.originalClass then
-				attributes.AetherClass = node.originalClass
+				attributes.MoralClass = node.originalClass
 			end
 			if marksCollision then
-				attributes.AetherRebuildCollision = ctx.collisionMarker
+				attributes.MoralRebuildCollision = ctx.collisionMarker
 			end
 			value = serializeAttributes(attributes, "")
 		else
@@ -1957,7 +1957,7 @@ local function fileNameFor(ctx)
 	base = string.gsub(string.gsub(base, "%s+", " "), "^%s*(.-)%s*$", "%1")
 	base = string.sub(base, 1, 120)
 	if base == "" then
-		base = "aether save"
+		base = "moral save"
 	end
 
 	local folder = options.Folder
@@ -1980,7 +1980,7 @@ local function fileNameFor(ctx)
 end
 
 --[[Main]]--
-local AetherSave = { Name = NAME, Version = VERSION }
+local MoralSave = { Name = NAME, Version = VERSION }
 
 local function testHidden(fn)
 	if not fn then
@@ -2078,7 +2078,7 @@ local function run(options, cleanup)
 	ctx.shareString = function(value)
 		local key = sharedKeys[value]
 		if not key then
-			key = base64(string.format("aether%010d", #sharedList + 1))
+			key = base64(string.format("moral%010d", #sharedList + 1))
 			sharedKeys[value] = key
 			table.insert(sharedList, { key, value })
 		end
@@ -2113,8 +2113,8 @@ local function run(options, cleanup)
 		end
 	end
 	if options.ScriptCache then
-		genv.__AetherScriptCache = genv.__AetherScriptCache or {}
-		ctx.scriptCache = genv.__AetherScriptCache
+		genv.__MoralScriptCache = genv.__MoralScriptCache or {}
+		ctx.scriptCache = genv.__MoralScriptCache
 	else
 		ctx.scriptCache = {}
 	end
@@ -2538,7 +2538,7 @@ local function run(options, cleanup)
 	print(string.format("saved %s (%s, %s instances, %d/%d scripts decompiled, %.1fs)", path or "to callback", formatBytes(totalBytes), commas(ctx.written), ctx.stats.decompiled + ctx.stats.cached, scriptCount, elapsed))
 	print(string.format("hidden properties: %s, fallback reader: %s, shared strings: %s", ctx.hidden and "yes" or "no", ctx.ugc and "yes" or "no", ctx.sharedStrings and "yes" or "no"))
 	if ctx.stats.fidelity > 0 then
-		warn(string.format("%s mesh parts: collision data couldn't be read, they'll load as Box unless the Aether Collision Fix plugin rebuilds them as %s", commas(ctx.stats.fidelity), ctx.collisionMarker))
+		warn(string.format("%s mesh parts: collision data couldn't be read, they'll load as Box unless the Moral Collision Fix plugin rebuilds them as %s", commas(ctx.stats.fidelity), ctx.collisionMarker))
 	end
 	if ctx.stats.playerGuis > 0 then
 		print(string.format("%d gui(s) built at runtime were saved into StarterGui", ctx.stats.playerGuis))
@@ -2549,16 +2549,16 @@ local function run(options, cleanup)
 	return result, summary
 end
 
-function AetherSave.save(a, b)
-	if genv.__AetherSaving then
+function MoralSave.save(a, b)
+	if genv.__MoralSaving then
 		warn("a save is already running")
 		return nil
 	end
-	genv.__AetherSaving = true
+	genv.__MoralSaving = true
 	local options = readOptions(a, b)
 	local cleanup = {}
 	local ok, result, summary = xpcall(run, debug.traceback, options, cleanup)
-	genv.__AetherSaving = nil
+	genv.__MoralSaving = nil
 	for i = #cleanup, 1, -1 do
 		pcall(cleanup[i], ok, ok and summary or "Save failed, check the console (F9)")
 	end
@@ -2569,12 +2569,12 @@ function AetherSave.save(a, b)
 	return result
 end
 
-genv.__AetherSaving = nil
+genv.__MoralSaving = nil
 
-setmetatable(AetherSave, {
+setmetatable(MoralSave, {
 	__call = function(_, a, b)
-		return AetherSave.save(a, b)
+		return MoralSave.save(a, b)
 	end,
 })
 
-return AetherSave
+return MoralSave
