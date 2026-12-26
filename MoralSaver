@@ -72,6 +72,21 @@ function Utility.FormatSize(Size)
 	return string.format("%.2f GB", Size / 1024 ^ 3)
 end
 
+function Utility.FormatTime(Seconds)
+	if Seconds < 60 then return string.format("%.1fs", Seconds) end
+	return string.format("%dm %02ds", Seconds // 60, Seconds % 60 // 1)
+end
+
+function Utility.ReadLuaMemory()
+	local Success, Kilobytes = pcall(function() return collectgarbage("count") end)
+	return Success and tonumber(Kilobytes) and math.floor(Kilobytes * 1024) or nil
+end
+
+function Utility.ReadGameMemory()
+	local Success, Megabytes = pcall(function() return game:GetService("Stats"):GetTotalMemoryUsageMb() end)
+	return Success and tonumber(Megabytes) and math.floor(Megabytes * 1024 ^ 2) or nil
+end
+
 function Utility.YesNo(Value)
 	return Value and "yes" or "no"
 end
@@ -891,8 +906,32 @@ local function IsExpectedType(Property, Value)
 	return Kind == "buffer" and PropertyType.Reads == "string"
 end
 
-local StatusBar = {}
+local StatusBar = { Current = nil }
 StatusBar.__index = StatusBar
+
+local HEADER_HEIGHT = 38
+local SECTION_HEIGHT = 28
+local ROW_HEIGHT = 20
+local PANEL_PADDING = 6
+local SLIDE_TIME = 0.35
+
+local STAT_SECTIONS = {
+	{ Name = "Time", Rows = { "Left in this step", "Reading bytecode", "Decompiling" } },
+	{ Name = "Memory", Rows = { "Whole game", "Lua scripts", "Lua change since start", "Highest Lua" } },
+	{ Name = "Instances", Rows = { "Found", "Saved", "Unions kept", "Unions turned into parts", "UI added from play", "Meshes without collision" } },
+	{ Name = "Scripts", Rows = { "Found scripts", "Decompiled", "Reused", "Failed", "Server only", "Skipped" } },
+	{ Name = "File", Rows = { "Name", "Written", "Shared strings saved" } },
+	{ Name = "Setup", Rows = { "Executor", "Decompiler", "Hidden properties", "Shared strings", "API data" } },
+}
+
+local Palette = {
+	Background = Color3.fromRGB(20, 20, 22),
+	Outline = Color3.fromRGB(48, 48, 52),
+	Text = Color3.fromRGB(240, 240, 242),
+	Faded = Color3.fromRGB(145, 145, 152),
+	Success = Color3.fromRGB(90, 200, 120),
+	Failure = Color3.fromRGB(230, 85, 85),
+}
 
 local function CreateObject(ClassName, Properties, Parent)
 	local Object = Instance.new(ClassName)
@@ -903,11 +942,65 @@ end
 
 local function CreateLabel(Parent, Properties)
 	Properties.BackgroundTransparency = 1
-	Properties.TextSize = 15
+	Properties.TextSize = 13
+	Properties.Font = Properties.Font or Enum.Font.Gotham
+	Properties.TextColor3 = Properties.TextColor3 or Palette.Faded
 	Properties.TextXAlignment = Properties.TextXAlignment or Enum.TextXAlignment.Left
 	Properties.TextYAlignment = Enum.TextYAlignment.Center
 	Properties.TextTruncate = Enum.TextTruncate.AtEnd
 	return CreateObject("TextLabel", Properties, Parent)
+end
+
+local function CreateArrow(Parent, RightOffset, Length)
+	local Arrow = CreateObject("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(1, -RightOffset, 0.5, 0),
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundTransparency = 1,
+	}, Parent)
+	for _, Side in ipairs({ -1, 1 }) do
+		local Line = CreateObject("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, Side * Length * 0.32, 0.5, 0),
+			Size = UDim2.fromOffset(Length, 2),
+			Rotation = Side * 45,
+			BackgroundColor3 = Palette.Faded,
+			BorderSizePixel = 0,
+		}, Arrow)
+		CreateObject("UICorner", { CornerRadius = UDim.new(1, 0) }, Line)
+	end
+	return Arrow
+end
+
+local function CreateButton(Parent, Height)
+	return CreateObject("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, Height) }, Parent)
+end
+
+local function CreateStat(Parent, Name, NameColor, RightSpace)
+	CreateLabel(Parent, { Text = Name, TextColor3 = NameColor, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0, 170, 1, 0) })
+	return CreateLabel(Parent, {
+		Text = "-",
+		TextColor3 = Palette.Text,
+		Position = UDim2.new(0, 130, 0, 0),
+		Size = UDim2.new(1, -130 - RightSpace, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+end
+
+local function CreateSection(Parent, Order, Description, Values)
+	local Frame = CreateObject("Frame", { LayoutOrder = Order, Size = UDim2.new(1, 0, 0, SECTION_HEIGHT), BackgroundTransparency = 1, ClipsDescendants = true }, Parent)
+	local Button = CreateButton(Frame, SECTION_HEIGHT)
+	Values[Description.Name] = CreateStat(Button, Description.Name, Palette.Text, 36)
+
+	for Position, Name in ipairs(Description.Rows) do
+		local Row = CreateObject("Frame", {
+			Position = UDim2.fromOffset(10, SECTION_HEIGHT + (Position - 1) * ROW_HEIGHT),
+			Size = UDim2.new(1, -10, 0, ROW_HEIGHT),
+			BackgroundTransparency = 1,
+		}, Frame)
+		Values[Name] = CreateStat(Row, Name, Palette.Faded, 36)
+	end
+	return { Frame = Frame, Button = Button, Arrow = CreateArrow(Button, 20, 6), OpenHeight = SECTION_HEIGHT + #Description.Rows * ROW_HEIGHT + PANEL_PADDING }
 end
 
 local function RandomName()
@@ -924,55 +1017,121 @@ local function ShowGui(Gui)
 	return Player ~= nil and pcall(function() Gui.Parent = Player:WaitForChild("PlayerGui", 5) end)
 end
 
+local function Animate(Object, Goal)
+	game:GetService("TweenService"):Create(Object, TweenInfo.new(SLIDE_TIME, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), Goal):Play()
+end
+
 function StatusBar.New()
+	if StatusBar.Current then StatusBar.Current:Destroy() end
+
 	local Gui = CreateObject("ScreenGui", { Name = RandomName(), IgnoreGuiInset = false, ResetOnSpawn = false, DisplayOrder = 2147483647 }, nil)
 	pcall(function() Gui.OnTopOfCoreBlur = true end)
 
-	local Bar = CreateObject("Frame", {
+	local Card = CreateObject("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0),
 		Position = UDim2.new(0.5, 0, 0, 6),
-		Size = UDim2.fromOffset(400, 30),
-		BackgroundColor3 = Color3.fromRGB(46, 46, 46),
+		Size = UDim2.new(1, -24, 0, HEADER_HEIGHT),
+		BackgroundColor3 = Palette.Background,
 		BorderSizePixel = 0,
+		ClipsDescendants = true,
 	}, Gui)
-	CreateObject("UICorner", { CornerRadius = UDim.new(0, 3) }, Bar)
-	CreateObject("UIStroke", { Color = Color3.fromRGB(24, 24, 24), ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, Bar)
+	CreateObject("UISizeConstraint", { MaxSize = Vector2.new(370, math.huge) }, Card)
+	CreateObject("UICorner", { CornerRadius = UDim.new(0, 10) }, Card)
+	CreateObject("UIStroke", { Color = Palette.Outline, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, Card)
 
-	CreateLabel(Bar, {
+	local Header = CreateButton(Card, HEADER_HEIGHT)
+	CreateLabel(Header, {
 		Text = BRAND,
-		Font = Enum.Font.SourceSansBold,
-		TextColor3 = Color3.fromRGB(232, 232, 232),
-		Position = UDim2.fromOffset(10, 0),
-		Size = UDim2.new(0, 50, 1, -2),
+		Font = Enum.Font.GothamBold,
+		TextColor3 = Palette.Text,
+		Position = UDim2.fromOffset(14, 0),
+		Size = UDim2.new(0, 44, 1, 0),
 	})
-	local Message = CreateLabel(Bar, {
-		Text = "Starting",
-		Font = Enum.Font.SourceSans,
-		TextColor3 = Color3.fromRGB(178, 178, 178),
-		Position = UDim2.fromOffset(62, 0),
-		Size = UDim2.new(1, -120, 1, -2),
-	})
-	local Percent = CreateLabel(Bar, {
+	local Message = CreateLabel(Header, { Text = "Starting", Position = UDim2.fromOffset(62, 0), Size = UDim2.new(1, -140, 1, 0) })
+	local Percent = CreateLabel(Header, {
 		Text = "",
-		Font = Enum.Font.SourceSans,
-		TextColor3 = Color3.fromRGB(130, 130, 130),
-		Position = UDim2.new(1, -52, 0, 0),
-		Size = UDim2.new(0, 42, 1, -2),
+		TextColor3 = Palette.Text,
+		Position = UDim2.new(1, -78, 0, 0),
+		Size = UDim2.new(0, 40, 1, 0),
 		TextXAlignment = Enum.TextXAlignment.Right,
 	})
-	local Fill = CreateObject("Frame", {
-		AnchorPoint = Vector2.new(0, 1),
-		Position = UDim2.fromScale(0, 1),
-		Size = UDim2.new(0, 0, 0, 2),
-		BackgroundColor3 = Color3.fromRGB(0, 162, 255),
+	local Track = CreateObject("Frame", {
+		Position = UDim2.new(0, 14, 1, -5),
+		Size = UDim2.new(1, -28, 0, 2),
+		BackgroundColor3 = Palette.Outline,
 		BorderSizePixel = 0,
-	}, Bar)
+	}, Header)
+	local Fill = CreateObject("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = Palette.Text, BorderSizePixel = 0 }, Track)
+
+	local Panel = CreateObject("ScrollingFrame", {
+		Position = UDim2.fromOffset(0, HEADER_HEIGHT),
+		Size = UDim2.new(1, 0, 0, 0),
+		CanvasSize = UDim2.new(),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 2,
+		ScrollBarImageColor3 = Palette.Faded,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+	}, Card)
+	CreateObject("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, Panel)
+	CreateObject("UIPadding", { PaddingTop = UDim.new(0, PANEL_PADDING) }, Panel)
+
+	local Values, Sections = {}, {}
+	for Order, Description in ipairs(STAT_SECTIONS) do Sections[Order] = CreateSection(Panel, Order, Description, Values) end
+
+	local self = setmetatable({
+		Gui = Gui,
+		Card = Card,
+		Message = Message,
+		Percent = Percent,
+		Fill = Fill,
+		Arrow = CreateArrow(Header, 20, 8),
+		Panel = Panel,
+		Sections = Sections,
+		Values = Values,
+		IsOpen = false,
+		IsExpired = false,
+		SmoothUntil = 0,
+	}, StatusBar)
+	Header.Activated:Connect(function() self:Toggle() end)
+	for _, Section in ipairs(Sections) do
+		Section.Button.Activated:Connect(function() self:ToggleSection(Section) end)
+	end
 
 	if not ShowGui(Gui) then
 		Gui:Destroy()
 		return nil
 	end
-	return setmetatable({ Gui = Gui, Message = Message, Percent = Percent, Fill = Fill }, StatusBar)
+	StatusBar.Current = self
+	return self
+end
+
+function StatusBar:Resize()
+	local PanelHeight = PANEL_PADDING * 2
+	for _, Section in ipairs(self.Sections) do PanelHeight += Section == self.OpenSection and Section.OpenHeight or SECTION_HEIGHT end
+	self.Panel.CanvasSize = UDim2.fromOffset(0, PanelHeight)
+
+	local VisibleHeight = math.min(PanelHeight, math.max(self.Gui.AbsoluteSize.Y - HEADER_HEIGHT - 24, SECTION_HEIGHT * 3))
+	self.SmoothUntil = os.clock() + SLIDE_TIME + 0.1
+	Animate(self.Panel, { Size = UDim2.new(1, 0, 0, VisibleHeight) })
+	Animate(self.Card, { Size = UDim2.new(1, -24, 0, HEADER_HEIGHT + (self.IsOpen and VisibleHeight or 0)) })
+end
+
+function StatusBar:Toggle()
+	self.IsOpen = not self.IsOpen
+	Animate(self.Arrow, { Rotation = self.IsOpen and 180 or 0 })
+	self:Resize()
+	if self.IsExpired and not self.IsOpen then task.delay(SLIDE_TIME, function() self:Expire() end) end
+end
+
+function StatusBar:ToggleSection(Chosen)
+	self.OpenSection = self.OpenSection ~= Chosen and Chosen or nil
+	for _, Section in ipairs(self.Sections) do
+		local IsOpen = Section == self.OpenSection
+		Animate(Section.Frame, { Size = UDim2.new(1, 0, 0, IsOpen and Section.OpenHeight or SECTION_HEIGHT) })
+		Animate(Section.Arrow, { Rotation = IsOpen and 180 or 0 })
+	end
+	self:Resize()
 end
 
 function StatusBar:Update(Text, Progress)
@@ -982,16 +1141,31 @@ function StatusBar:Update(Text, Progress)
 		return
 	end
 	Progress = math.clamp(Progress, 0, 1)
-	self.Fill.Size = UDim2.new(Progress, 0, 0, 2)
+	self.Fill.Size = UDim2.fromScale(Progress, 1)
 	self.Percent.Text = math.floor(Progress * 100) .. "%"
+end
+
+function StatusBar:UpdateStats(Stats)
+	for Name, Label in pairs(self.Values) do Label.Text = Stats[Name] or "-" end
 end
 
 function StatusBar:Finish(Success, Text)
 	self.Message.Text = Text
+	self.Message.Size = UDim2.new(1, -100, 1, 0)
 	self.Percent.Text = ""
-	self.Fill.Size = UDim2.new(1, 0, 0, 2)
-	self.Fill.BackgroundColor3 = Success and Color3.fromRGB(80, 190, 100) or Color3.fromRGB(220, 70, 70)
-	task.delay(Success and 6 or 10, function() self.Gui:Destroy() end)
+	self.Fill.Size = UDim2.fromScale(1, 1)
+	self.Fill.BackgroundColor3 = Success and Palette.Success or Palette.Failure
+	task.delay(Success and 6 or 10, function() self:Expire() end)
+end
+
+function StatusBar:Expire()
+	self.IsExpired = true
+	if not self.IsOpen then self:Destroy() end
+end
+
+function StatusBar:Destroy()
+	self.Gui:Destroy()
+	if StatusBar.Current == self then StatusBar.Current = nil end
 end
 
 local DefaultSettings = {
@@ -1101,6 +1275,7 @@ local function ReadSettings(Target, Extra)
 end
 
 local FRAME_TIME = 0.1
+local SMOOTH_FRAME_TIME = 0.008
 local LINE_CACHE_SIZE = 4096
 local SEGMENT_SIZE = 2 * 1024 * 1024
 local MAX_THREADS = 16
@@ -1219,6 +1394,7 @@ function Session.New(Settings, Bar)
 	local self = setmetatable({
 		Settings = Settings,
 		Bar = Bar,
+		Started = os.clock(),
 		LastPause = os.clock(),
 		LastProgress = 0,
 		LocalPlayer = Players.LocalPlayer,
@@ -1259,7 +1435,66 @@ function Session.New(Settings, Bar)
 end
 
 function Session:ShowMessage(Text, Progress)
-	if self.Bar then self.Bar:Update(Text, Progress) end
+	if not self.Bar then return end
+	local StepName = string.match(Text, "^%a+ ?%a*")
+	if StepName ~= self.StepName then self.StepName, self.StepStarted = StepName, os.clock() end
+	self.StepProgress = Progress
+	self.Bar:Update(Text, Progress)
+	self:ShowStats()
+end
+
+function Session:ShowStats()
+	if not self.Bar then return end
+	local Stats, Count, Now = self.Stats, Utility.FormatCount, os.clock()
+	local Values = {}
+
+	local Progress = self.StepProgress
+	Values["Time"] = Utility.FormatTime(Now - self.Started)
+	Values["Left in this step"] = Progress and Progress > 0.02 and Progress < 1 and "about " .. Utility.FormatTime((Now - self.StepStarted) * (1 - Progress) / Progress) or nil
+	Values["Reading bytecode"] = Utility.FormatTime(Stats.BytecodeTime)
+	Values["Decompiling"] = Utility.FormatTime(Stats.DecompileTime)
+
+	local GameMemory, LuaMemory = Utility.ReadGameMemory(), Utility.ReadLuaMemory()
+	if LuaMemory then
+		self.StartMemory = self.StartMemory or LuaMemory
+		self.PeakMemory = math.max(self.PeakMemory or 0, LuaMemory)
+		local Change = LuaMemory - self.StartMemory
+		Values["Lua scripts"] = Utility.FormatSize(LuaMemory)
+		Values["Lua change since start"] = (Change < 0 and "-" or "+") .. Utility.FormatSize(math.abs(Change))
+		Values["Highest Lua"] = Utility.FormatSize(self.PeakMemory)
+	end
+	Values["Whole game"] = GameMemory and Utility.FormatSize(GameMemory)
+	Values["Memory"] = Values["Whole game"] or Values["Lua scripts"]
+
+	Values["Instances"] = Count(self.Found)
+	if self.Written > 0 and self.Written < self.Found then Values["Instances"] = Count(self.Written) .. " / " .. Values["Instances"] end
+	Values["Found"] = Count(self.Found)
+	Values["Saved"] = Count(self.Written)
+	Values["Unions kept"] = Count(Stats.Unions)
+	Values["Unions turned into parts"] = Count(Stats.UnionParts)
+	Values["UI added from play"] = Count(Stats.RuntimeGuis)
+	Values["Meshes without collision"] = Count(Stats.Collisions)
+
+	Values["Scripts"] = Count(Stats.Decompiled + Stats.Cached) .. " / " .. Count(#self.Scripts)
+	Values["Found scripts"] = Count(#self.Scripts)
+	Values["Decompiled"] = Count(Stats.Decompiled)
+	Values["Reused"] = Count(Stats.Cached)
+	Values["Failed"] = Count(Stats.Failed)
+	Values["Server only"] = Count(Stats.Server)
+	Values["Skipped"] = Count(Stats.Skipped)
+
+	Values["File"] = Utility.FormatSize(self.WrittenBytes)
+	Values["Name"] = self.Path
+	Values["Written"] = self.IsStreaming ~= nil and (self.IsStreaming and "in pieces" or "all at once") or nil
+	Values["Shared strings saved"] = Count(#self.SharedTexts)
+
+	Values["Setup"] = Executor.Name
+	Values["Executor"] = Executor.Name
+	Values["Decompiler"] = self.DecompilerName
+	Values["Hidden properties"] = Utility.YesNo(self.ReadHidden)
+	Values["Shared strings"] = Utility.YesNo(self.ReadsSharedStrings)
+	Values["API data"] = Schema.Origin and (Schema.Origin == "cache" and "saved copy" or "downloaded")
+	self.Bar:UpdateStats(Values)
 end
 
 function Session:ShowScriptProgress(Current, Total)
@@ -1271,7 +1506,9 @@ function Session:ShowScriptProgress(Current, Total)
 end
 
 function Session:Breathe()
-	if os.clock() - self.LastPause <= FRAME_TIME then return end
+	local Now = os.clock()
+	local IsSliding = self.Bar and Now < self.Bar.SmoothUntil
+	if Now - self.LastPause <= (IsSliding and SMOOTH_FRAME_TIME or FRAME_TIME) then return end
 	if self.OnPause then self.OnPause() end
 	RunService.Heartbeat:Wait()
 	self.LastPause = os.clock()
@@ -2132,9 +2369,14 @@ function Session:WriteDocument(Write)
 end
 
 local function CleanFileName(Name)
-	Name = string.gsub(Name, "[^%w%s_%-%(%)]", "")
+	Name = string.gsub(Name, "[^%w%s%p]", "")
+	Name = string.gsub(Name, ":%s+", " - ")
+	Name = string.gsub(Name, "[:/\\|]", "-")
+	Name = string.gsub(Name, '"', "'")
+	Name = string.gsub(Name, "[<>*?]", "")
+	Name = string.gsub(Name, "%.%.+", ".")
 	Name = string.gsub(Name, "%s+", " ")
-	return string.sub(string.match(Name, "^%s*(.-)%s*$"), 1, 120)
+	return string.match(string.sub(string.match(Name, "^[%s%.]*(.*)$"), 1, 120), "^(.-)[%s%.]*$")
 end
 
 local function ReadGameName()
@@ -2152,7 +2394,7 @@ function Session:ChooseName()
 			Name ..= " " .. (Target and Target.Name or "")
 		end
 	end
-	Name = CleanFileName(Name)
+	Name = CleanFileName((string.gsub(Name, "%.rbx[lm]x?$", "")))
 	return Name ~= "" and Name or "moral save"
 end
 
@@ -2186,9 +2428,11 @@ end
 function Session:Export()
 	local Callback = self.Settings.Callback
 	local Path = not Callback and self:ChoosePath() or nil
+	self.Path = Path
 	if not Callback and not Executor.WriteFile then error("this executor has no writefile; pass a Callback option instead", 0) end
 
 	local Streams = self:ShouldStream()
+	self.IsStreaming = Streams
 	local Segments = {}
 	local Pieces, PieceCount, PendingBytes = {}, 0, 0
 
@@ -2320,6 +2564,7 @@ local function RunSave(Settings, Cleanup)
 	Save:DecompileScripts()
 	Save:AddInfo()
 	local Path = Save:Export()
+	Save:ShowStats()
 
 	local Elapsed = os.clock() - Started
 	return Save:BuildResult(Path, Elapsed), Save:PrintReport(Path, Elapsed)
