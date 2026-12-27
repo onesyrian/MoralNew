@@ -1677,7 +1677,8 @@ local SAVED_SERVICES = {
 
 local SCRIPT_CLASSES = { LocalScript = true, ModuleScript = true, Script = true }
 local UNION_CLASSES = { UnionOperation = true, IntersectOperation = true }
-local PET_TIMEOUT = 10
+local PET_TIMEOUT = 30
+local PET_THREADS = 64
 local COLLISION_PROPERTIES = { PhysicalConfigData = true, MeshData2 = true, ChildData2 = true }
 local UNION_PROPERTIES = { "AssetId", "MeshData", "ChildData", "MeshData2", "ChildData2" }
 
@@ -2208,31 +2209,56 @@ function Session:AddPetModels(Cleanup)
 
 	local AllModels = Instance.new("Folder")
 	AllModels.Name = "__PET_MODELS"
-	AllModels.Parent = workspace
 	table.insert(Cleanup, function() AllModels:Destroy() end)
 
 	local PetFolders = {}
-	for Index, PetName in ipairs(PetNames) do
-		local PetFolder = PetFolders[PetName]
-		if not PetFolder then
-			PetFolder = Instance.new("Folder")
-			PetFolder.Name = PetName
-			PetFolder.Parent = AllModels
-			PetFolders[PetName] = PetFolder
-		end
+	for _, PetName in ipairs(PetNames) do
+		if PetFolders[PetName] then continue end
+		local PetFolder = Instance.new("Folder")
+		PetFolder.Name = PetName
+		PetFolder.Parent = AllModels
+		PetFolders[PetName] = PetFolder
+	end
 
+	local function BuildPet(PetName)
 		local Built, Message = RunAsGame(function()
 			local Pet = PetItem(PetName):Clone()
 			for Variant = 1, 2 do
-				if Variant == 2 then Pet:SetGolden() end
+				if Variant == 2 then
+					if Pet:Directory().preventGolden then continue end
+					Pet:SetGolden()
+				end
 				local Model = Pet:GetPart()
-				if Model then Model:Clone().Parent = PetFolder else warn("Pet : " .. PetName .. " could not get model") end
+				if Model then Model:Clone().Parent = PetFolders[PetName] else warn("Pet : " .. PetName .. " could not get model") end
 			end
 		end)
 		if not Built then warn("Pet : " .. PetName .. " failed: " .. tostring(Message)) end
-		self:ShowMessage("Loading pets  " .. Utility.FormatCount(Index) .. " / " .. Utility.FormatCount(#PetNames), Index / #PetNames)
-		self:Breathe()
 	end
+
+	local Caller = coroutine.running()
+	local NextPet, Finished, Running, Paused, LastShown = 1, 0, PET_THREADS, false, 0
+	local function Work()
+		while NextPet <= #PetNames do
+			local PetName = PetNames[NextPet]
+			NextPet += 1
+			BuildPet(PetName)
+			Finished += 1
+			if os.clock() - LastShown > 0.1 or Finished == #PetNames then
+				LastShown = os.clock()
+				pcall(self.ShowMessage, self, "Loading pets  " .. Utility.FormatCount(Finished) .. " / " .. Utility.FormatCount(#PetNames), Finished / #PetNames)
+			end
+			self:Breathe()
+		end
+		Running -= 1
+		if Running == 0 and Paused then task.spawn(Caller) end
+	end
+
+	for _ = 1, PET_THREADS do task.spawn(Work) end
+	if Running > 0 then
+		Paused = true
+		coroutine.yield()
+	end
+	AllModels.Parent = workspace
 end
 
 function Session:ScanGame()
