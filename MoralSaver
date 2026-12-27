@@ -864,6 +864,8 @@ local PropertyTypes = {
 local NO_VALUE = newproxy(false)
 local PAUSE_INTERVAL = 8192
 local HASH_BITS = 14
+local ZSTD_LEVEL = 17
+local ZSTD_MAGIC = 0xFD2FB528
 local TWO_TO_32 = 2 ^ 32
 local LARGEST_INT64 = 2 ^ 63 - 1024
 
@@ -1156,10 +1158,35 @@ local BinaryTypes = {
 	},
 }
 
+local PackWithZstd = nil
+
+pcall(function()
+	local EncodingService = game:GetService("EncodingService")
+	local Zstd = Enum.CompressionAlgorithm.Zstd
+	local function Pack(Input)
+		return EncodingService:CompressBuffer(Input, Zstd, ZSTD_LEVEL)
+	end
+
+	local Sample = string.rep("moral\0\255", 64)
+	local Packed = Pack(buffer.fromstring(Sample))
+	if buffer.readu32(Packed, 0) ~= ZSTD_MAGIC then return end
+	if buffer.tostring(EncodingService:DecompressBuffer(Packed, Zstd)) == Sample then PackWithZstd = Pack end
+end)
+
 local HashTable = buffer.create(2 ^ HASH_BITS * 4)
 
 local function Compress(Data, Length, Pause)
 	if Length < 32 then return nil end
+	if PackWithZstd then
+		local Input = buffer.create(Length)
+		buffer.copy(Input, 0, Data, 0, Length)
+		local Success, Packed = pcall(PackWithZstd, Input)
+		if Success and buffer.readu32(Packed, 0) == ZSTD_MAGIC then
+			Pause(true)
+			return buffer.len(Packed) < Length and buffer.tostring(Packed) or nil
+		end
+	end
+
 	local Output = buffer.create(Length + Length // 255 + 32)
 	local Written, Position, Anchor, Misses, NextPause = 0, 0, 0, 0, 65536
 	local SearchEnd, MatchLimit, HashShift = Length - 12, Length - 5, 32 - HASH_BITS
