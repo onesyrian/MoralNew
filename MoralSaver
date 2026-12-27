@@ -1582,6 +1582,7 @@ local DefaultSettings = {
 	RemovePlayerCharacters = true,
 	IsolateLocalPlayer = false,
 	IsolatePlayers = false,
+	PS99PetModels = game.GameId == 3317771874,
 
 	IgnoreDefaultProperties = true,
 	IgnoreProperties = {},
@@ -1676,6 +1677,7 @@ local SAVED_SERVICES = {
 
 local SCRIPT_CLASSES = { LocalScript = true, ModuleScript = true, Script = true }
 local UNION_CLASSES = { UnionOperation = true, IntersectOperation = true }
+local PET_TIMEOUT = 10
 local COLLISION_PROPERTIES = { PhysicalConfigData = true, MeshData2 = true, ChildData2 = true }
 local UNION_PROPERTIES = { "AssetId", "MeshData", "ChildData", "MeshData2", "ChildData2" }
 
@@ -2168,6 +2170,69 @@ function Session:FindRoot(Matches)
 		if Root.Object and Matches(Root.Object) then return Root end
 	end
 	return nil
+end
+
+function Session:SavesWorkspace()
+	local Settings = self.Settings
+	if Settings.Object then return Settings.Object == workspace end
+	if type(Settings.Mode) == "table" then return table.find(Settings.Mode, "Workspace") ~= nil end
+	return Settings.Mode == "full" or Settings.Mode == "optimized"
+end
+
+function Session:AddPetModels(Cleanup)
+	if not self.Settings.PS99PetModels or not self:SavesWorkspace() then return end
+
+	local function RunAsGame(Callback)
+		return Utility.CallWithin(PET_TIMEOUT, function()
+			if Executor.SetIdentity then pcall(Executor.SetIdentity, 2) end
+			local Outcome = table.pack(pcall(Callback))
+			if Executor.SetIdentity then pcall(Executor.SetIdentity, 8) end
+			if not Outcome[1] then error(Outcome[2], 0) end
+			return table.unpack(Outcome, 2, Outcome.n)
+		end)
+	end
+
+	self:ShowMessage("Loading pets")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local PetNames = {}
+	local Success, PetItem = RunAsGame(function()
+		for _, Module in ipairs(ReplicatedStorage.__DIRECTORY.Pets:GetDescendants()) do
+			if Module:IsA("ModuleScript") then table.insert(PetNames, Module.Name) end
+		end
+		return require(ReplicatedStorage.Library.Items.PetItem)
+	end)
+	if not Success then
+		warn("couldn't load the pet models: " .. tostring(PetItem))
+		return
+	end
+
+	local AllModels = Instance.new("Folder")
+	AllModels.Name = "__PET_MODELS"
+	AllModels.Parent = workspace
+	table.insert(Cleanup, function() AllModels:Destroy() end)
+
+	local PetFolders = {}
+	for Index, PetName in ipairs(PetNames) do
+		local PetFolder = PetFolders[PetName]
+		if not PetFolder then
+			PetFolder = Instance.new("Folder")
+			PetFolder.Name = PetName
+			PetFolder.Parent = AllModels
+			PetFolders[PetName] = PetFolder
+		end
+
+		local Built, Message = RunAsGame(function()
+			local Pet = PetItem(PetName):Clone()
+			for Variant = 1, 2 do
+				if Variant == 2 then Pet:SetGolden() end
+				local Model = Pet:GetPart()
+				if Model then Model:Clone().Parent = PetFolder else warn("Pet : " .. PetName .. " could not get model") end
+			end
+		end)
+		if not Built then warn("Pet : " .. PetName .. " failed: " .. tostring(Message)) end
+		self:ShowMessage("Loading pets  " .. Utility.FormatCount(Index) .. " / " .. Utility.FormatCount(#PetNames), Index / #PetNames)
+		self:Breathe()
+	end
 end
 
 function Session:ScanGame()
@@ -3194,6 +3259,7 @@ local function RunSave(Settings, Cleanup)
 	Save:SetUpDecompiler()
 	Save:HoldGame(Cleanup)
 	Save:SetUpIgnored()
+	Save:AddPetModels(Cleanup)
 
 	Save.OnPause = function() Save:ShowMessage("Scanning  " .. Utility.FormatCount(Save.Found) .. " instances") end
 	Save:ShowMessage("Scanning")
